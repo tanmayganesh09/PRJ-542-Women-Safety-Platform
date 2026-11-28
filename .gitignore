@@ -1,0 +1,8 @@
+node_modules/
+dist/
+build/
+.env
+__pycache__/
+*.pyc
+mobile/
+.DS_Store

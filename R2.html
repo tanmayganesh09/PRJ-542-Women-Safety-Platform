@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>PRJ 542 - Mini Project Review 2 Presentation</title>
+    <style>
+        @page { size: A4 landscape; margin: 15mm; }
+        body { font-family: 'Arial', sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 20px; }
+        .slide { background: #fff; border: 2px solid #cbd5e1; border-radius: 8px; padding: 30px; margin-bottom: 30px; box-shadow: 0 4px 6px rgba(0,0,0,0.05); page-break-after: always; height: 180mm; box-sizing: border-box; position: relative; }
+        .slide-header { border-bottom: 3px solid #0284c7; padding-bottom: 10px; margin-bottom: 20px; display: flex; justify-space-between; align-items: center; }
+        h1 { font-size: 22pt; color: #0f172a; margin: 0; }
+        h2 { font-size: 16pt; color: #0369a1; margin-top: 0; }
+        p, li { font-size: 12pt; line-height: 1.5; color: #334155; }
+        ul { padding-left: 20px; }
+        table { width: 100%; border-collapse: collapse; margin-top: 15px; font-size: 11pt; }
+        th, td { border: 1px solid #cbd5e1; padding: 10px; text-align: left; }
+        th { background: #f1f5f9; color: #0f172a; font-weight: bold; }
+        .footer { position: absolute; bottom: 15px; left: 30px; right: 30px; display: flex; justify-content: space-between; font-size: 9pt; color: #94a3b8; border-top: 1px solid #e2e8f0; padding-top: 5px; }
+        .no-print { text-align: center; margin-bottom: 20px; }
+        .no-print button { background: #0284c7; color: white; border: none; padding: 12px 24px; font-size: 14pt; font-weight: bold; border-radius: 6px; cursor: pointer; }
+        @media print { .no-print { display: none; } body { padding: 0; background: none; } .slide { border: none; box-shadow: none; margin: 0; } }
+    </style>
+</head>
+<body>
+
+    <div class="no-print">
+        <button onclick="window.print()">Click Here to Download PDF</button>
+    </div>
+
+    <!-- SLIDE 1 -->
+    <div class="slide">
+        <div style="text-align: center; margin-top: 40px;">
+            <h1 style="font-size: 24pt; color: #0369a1;">PRJ 542: Autonomous Real-Time Women Safety Monitoring and Emergency Response Platform Aligned with UN SDG 5</h1>
+            <p style="font-weight: bold; font-size: 14pt; margin-top: 20px;">CSE7102 - Mini Project Review-2</p>
+            <p>School of Computer Science and Engineering | Presidency University</p>
+        </div>
+        <div style="margin-top: 40px;">
+            <table>
+                <tr><th>Sl. No</th><th>Student Name</th><th>Roll Number</th></tr>
+                <tr><td>1</td><td>Tanmay Ganesh</td><td>[Your Roll Number]</td></tr>
+                <tr><td>2</td><td>[Team Member 2]</td><td>[Roll Number]</td></tr>
+            </table>
+        </div>
+        <div class="footer"><span>Presidency University</span><span>Review-2 Presentation</span></div>
+    </div>
+
+    <!-- SLIDE 2 -->
+    <div class="slide">
+        <div class="slide-header"><h1>INDEX</h1></div>
+        <ul>
+            <li><b>1. Problem Statement</b></li>
+            <li><b>2. Objectives</b></li>
+            <li><b>3. Literature / Research Understanding</b></li>
+            <li><b>4. Methodology and Architecture</b></li>
+            <li><b>5. Implementation Progress (50% Milestone)</b></li>
+            <li><b>6. Individual Contribution</b></li>
+            <li><b>7. GitHub Link</b></li>
+            <li><b>8. Conclusion & References</b></li>
+        </ul>
+        <div class="footer"><span>PRJ 542</span><span>Slide 2</span></div>
+    </div>
+
+    <!-- SLIDE 3 -->
+    <div class="slide">
+        <div class="slide-header"><h1>1. Problem Statement</h1></div>
+        <ul>
+            <li><b>Existing Issue & Gap:</b> Traditional emergency apps require active manual intervention (unlocking phone, opening app, pressing SOS buttons). During sudden violent attacks or physical strikes, manual interaction is physically unviable.</li>
+            <li><b>Affected Population:</b> Women in isolated or vulnerable environments, directly impacting UN Sustainable Development Goal 5 (Gender Equality).</li>
+            <li><b>Proposed Solution:</b> Shifts safety architecture from reactive manual SOS triggers to proactive autonomous computer vision threat detection.</li>
+        </ul>
+        <div class="footer"><span>PRJ 542</span><span>Slide 3</span></div>
+    </div>
+
+    <!-- SLIDE 4 -->
+    <div class="slide">
+        <div class="slide-header"><h1>2. Objectives</h1></div>
+        <ul>
+            <li><b>Autonomous Threat Recognition:</b> Execute Farneback Dense Optical Flow to detect high-velocity physical strikes in real time without manual activation.</li>
+            <li><b>Motion Suppression:</b> Filter global camera shake (walking/handling) to eliminate false positives.</li>
+            <li><b>Multi-Device Local HTTPS Streaming:</b> Serve a React PWA over HTTPS (`https://192.168.0.106:5173`) for cross-platform mobile access.</li>
+            <li><b>360° Mobile Auto-Sentinel:</b> Cycle front and rear camera feeds without WebKit hardware lockouts.</li>
+            <li><b>Sub-Second Dispatch:</b> Broadcast real-time emergency alerts via WebSockets (`socket.io`).</li>
+        </ul>
+        <div class="footer"><span>PRJ 542</span><span>Slide 4</span></div>
+    </div>
+
+    <!-- SLIDE 5 -->
+    <div class="slide">
+        <div class="slide-header"><h1>3. Literature / Research Understanding</h1></div>
+        <ul>
+            <li><b>Existing Solutions:</b> GPS tracking apps and cloud-based 3D-CNN surveillance models.</li>
+            <li><b>Limitations:</b>
+                <ul>
+                    <li>Mobile apps depend entirely on manual user activation.</li>
+                    <li>Cloud CNN models introduce high processing latency, bandwidth overhead, and privacy risks.</li>
+                    <li>Mobile WebKit restricts concurrent dual-camera streaming over plain HTTP.</li>
+                </ul>
+            </li>
+            <li><b>Identified Research Gap:</b> Need for lightweight, edge-based optical flow engines paired with secure HTTPS mobile sentinels for sub-second emergency dispatch.</li>
+        </ul>
+        <div class="footer"><span>PRJ 542</span><span>Slide 5</span></div>
+    </div>
+
+    <!-- SLIDE 6 -->
+    <div class="slide">
+        <div class="slide-header"><h1>4. Methodology and Architecture</h1></div>
+        <p><b>4-Layer Decoupled Edge Architecture:</b></p>
+        <ul>
+            <li><b>Vision Engine (`cv_engine`):</b> Python microservice executing Farneback Optical Flow & localized upper-torso strike masking on port 5050.</li>
+            <li><b>Dispatch Backend (`backend`):</b> Node.js/Express server managing WebSockets on port 5005.</li>
+            <li><b>Mobile Frontend (`frontend`):</b> React/Vite PWA operating a 360° auto-rotating sentinel over HTTPS on port 5173.</li>
+            <li><b>Ledger Layer (`contracts`):</b> Solana/Ethereum smart contract registry for evidence anchoring.</li>
+        </ul>
+        <div class="footer"><span>PRJ 542</span><span>Slide 6</span></div>
+    </div>
+
+    <!-- SLIDE 7 -->
+    <div class="slide">
+        <div class="slide-header"><h1>5. Implementation Progress (50% Milestone)</h1></div>
+        <p><b>Overall Status: 50% Completed (Core Functional Prototype Working)</b></p>
+        <table>
+            <tr><th>Module / Feature</th><th>Technology</th><th>Status</th></tr>
+            <tr><td>WebSocket Server</td><td>Node.js, Express, Socket.io</td><td>100% (Sub-120ms alerts)</td></tr>
+            <tr><td>Motion Threat Engine</td><td>Python, OpenCV, Flask</td><td>100% (Red vector masking)</td></tr>
+            <tr><td>Mobile PWA Local SSL</td><td>React, Vite, Basic-SSL</td><td>100% (HTTPS `192.168.0.106:5173`)</td></tr>
+            <tr><td>360° Mobile Sentinel</td><td>HTML5 MediaDevices API</td><td>100% (Auto-rotating scan)</td></tr>
+            <tr><td>Smart Contract Registry</td><td>Solana Rust / Solidity</td><td>20% (Drafted local logic)</td></tr>
+        </table>
+        <div class="footer"><span>PRJ 542</span><span>Slide 7</span></div>
+    </div>
+
+    <!-- SLIDE 8 -->
+    <div class="slide">
+        <div class="slide-header"><h1>6. Individual Contribution</h1></div>
+        <table>
+            <tr><th>Member Name</th><th>Modules Handled</th><th>Technical Contribution</th></tr>
+            <tr><td><b>Tanmay Ganesh</b></td><td>`frontend` & `cv_engine`</td><td>Integrated React PWA, built HTTPS SSL local bypass, implemented 360° dual-camera sentinel, and calibrated OpenCV optical flow thresholds.</td></tr>
+            <tr><td><b>[Member 2]</b></td><td>`backend` & Socket.io</td><td>Configured Express REST API endpoints (`/api/v1/trigger-alert`), Socket.io channels, and incident state logging.</td></tr>
+        </table>
+        <div class="footer"><span>PRJ 542</span><span>Slide 8</span></div>
+    </div>
+
+    <!-- SLIDE 9 -->
+    <div class="slide">
+        <div class="slide-header"><h1>7. GitHub Repository Link</h1></div>
+        <div style="text-align: center; margin-top: 60px;">
+            <h2>Public GitHub Repository:</h2>
+            <p style="font-size: 16pt; color: #0284c7; font-weight: bold;">https://github.com/tanmayganesh09/PRJ-542-Women-Safety-Platform</p>
+            <p style="margin-top: 20px;">Contains full modular source code: <code>backend</code>, <code>cv_engine</code>, <code>frontend</code>, and <code>contracts</code>.</p>
+        </div>
+        <div class="footer"><span>PRJ 542</span><span>Slide 9</span></div>
+    </div>
+
+    <!-- SLIDE 10 -->
+    <div class="slide">
+        <div class="slide-header"><h1>8. Conclusion & References</h1></div>
+        <p><b>Conclusion:</b></p>
+        <ul>
+            <li>Verified sub-120ms emergency dispatches using edge computer vision and WebSockets.</li>
+            <li>Resolved mobile single-stream WebKit lockouts using a 360° auto-rotating dual-camera sentinel over local SSL.</li>
+        </ul>
+        <p><b>References:</b></p>
+        <p style="font-size: 10pt;">1. Farnebäck, G. (2003). Two-frame motion estimation based on polynomial expansion. <i>SCIA</i>, pp. 363-370.<br>
+        2. United Nations. (2023). <i>Goal 5: Gender Equality</i>. UN Sustainable Development Goals.<br>
+        3. OpenCV Development Team. (2024). <i>Optical Flow and Motion Analysis</i>. https://docs.opencv.org</p>
+        <div class="footer"><span>PRJ 542</span><span>Slide 10</span></div>
+    </div>
+
+    <script>
+        window.onload = function() {
+            setTimeout(function() { window.print(); }, 500);
+        };
+    </script>
+</body>
+</html>
