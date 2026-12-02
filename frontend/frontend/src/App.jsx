@@ -26,9 +26,8 @@ import {
   clearAllLocalData
 } from './offlineStore';
 import {
-  processDownsampledFrame,
-  calculateGForce,
-  evaluateSensorThreat
+  createTemporalDetector,
+  calculateGForce
 } from './wasmEngine';
 import { triggerSMSFallback } from './smsFallback';
 
@@ -54,14 +53,17 @@ export default function App() {
   const [monitorState, setMonitorState] = useState('DISARMED'); // DISARMED | ARMING | MONITORING | WARNING
   const [warningReason, setWarningReason] = useState('');
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
-  const [socketConnected, setSocketConnected] = useState(false);
-  const [backendHealth, setBackendHealth] = useState({ status: 'unknown', dbMode: 'unknown' });
+  const [socketStatus, setSocketStatus] = useState('Connecting'); // Connecting | Connected | Reconnecting | Disconnected
+  const [backendHealth, setBackendHealth] = useState({ status: 'checking', dbMode: 'checking' });
 
   // Sensors & Permissions
   const [cameraStatus, setCameraStatus] = useState('IDLE'); // IDLE | ACTIVE | DENIED | UNAVAILABLE | PAUSED_HIDDEN
   const motionSupported = typeof window !== 'undefined' && 'DeviceMotionEvent' in window;
   const [velocity, setVelocity] = useState(0);
   const [gForce, setGForce] = useState(1.0);
+  const [personDetected, setPersonDetected] = useState(false);
+  const [activityState, setActivityState] = useState('NORMAL_ACTIVITY');
+  const [detectionConfidence, setDetectionConfidence] = useState(0);
 
   // Location (never fabricated)
   const [location, setLocation] = useState({
@@ -83,11 +85,14 @@ export default function App() {
   const [contacts, setContacts] = useState(loadContacts);
   const [contactName, setContactName] = useState('');
   const [contactPhone, setContactPhone] = useState('');
+  const [editingContactId, setEditingContactId] = useState(null);
   const [contactError, setContactError] = useState('');
+  const [smsPreview, setSmsPreview] = useState(null);
 
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const prevFrameRef = useRef(null);
+  const detectorRef = useRef(createTemporalDetector());
   const lastWarningAtRef = useRef(0);
   const gForceRef = useRef(1.0);
 
@@ -138,12 +143,20 @@ export default function App() {
 
     const socket = io(API_BASE_URL, {
       transports: ['websocket', 'polling'],
-      reconnectionAttempts: 5,
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 2000,
+      reconnectionDelayMax: 10000,
       timeout: 5000
     });
 
-    socket.on('connect', () => setSocketConnected(true));
-    socket.on('disconnect', () => setSocketConnected(false));
+    socket.on('connect', () => {
+      setSocketStatus('Connected');
+      fetchHealthAndIncidents();
+    });
+    socket.on('reconnect_attempt', () => setSocketStatus('Reconnecting'));
+    socket.on('connect_error', () => setSocketStatus('Disconnected'));
+    socket.on('disconnect', () => setSocketStatus('Disconnected'));
     socket.on('AUTOMATIC_THREAT_ALERT', (alert) => {
       setIncidents((prev) => {
         if (prev.some((i) => i.eventId && i.eventId === alert.eventId)) {
@@ -162,7 +175,12 @@ export default function App() {
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
 
+    const healthTimer = setInterval(() => {
+      fetchHealthAndIncidents();
+    }, 10000);
+
     return () => {
+      clearInterval(healthTimer);
       socket.disconnect();
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
@@ -293,13 +311,15 @@ export default function App() {
       }
 
       if (prevFrameRef.current) {
-        const { velocity: vel } = processDownsampledFrame(prevFrameRef.current, lum, 0.25);
-        setVelocity(Number(vel.toFixed(1)));
-        const evalRes = evaluateSensorThreat(vel, gForceRef.current, vel > 45 ? 1 : 0);
+        const res = detectorRef.current.evaluateFrame(prevFrameRef.current, lum, gForceRef.current, 0.25);
+        setVelocity(res.velocity);
+        setPersonDetected(res.personPresent);
+        setActivityState(res.activityState);
+        setDetectionConfidence(res.confidence);
         const now = Date.now();
-        if ((evalRes.level === 'WARNING' || evalRes.level === 'THREAT') && now - lastWarningAtRef.current > 8000) {
+        if (res.level === 'WARNING' && now - lastWarningAtRef.current > 12000) {
           lastWarningAtRef.current = now;
-          setWarningReason(evalRes.reason);
+          setWarningReason(`${res.reason} (Motion Anomaly Score: ${Math.round(res.confidence * 100)}%)`);
           setMonitorState('WARNING');
         }
       }
@@ -379,27 +399,42 @@ export default function App() {
   };
 
   const handleSMSHandoff = () => {
-    const res = triggerSMSFallback(contacts, velocity, location, 'PRJ 542 SOS');
+    const primary = contacts.filter((c) => c.isPrimary);
+    const targets = primary.length > 0 ? primary : contacts;
+    const res = triggerSMSFallback(targets, velocity, location, 'PRJ 542 SOS');
     if (res.opened) {
-      setStatusBanner('Messaging app opened — please confirm sending in your SMS app.');
+      setSmsPreview(res.uri);
+      setStatusBanner('Messaging app opened — please confirm sending in your SMS app. (On desktop, a compatible SMS app is required.)');
     } else {
       setStatusBanner(res.reason);
     }
   };
 
-  const handleAddContact = (e) => {
+  const handleSaveContact = (e) => {
     e.preventDefault();
     const cleaned = contactPhone.replace(/[^\d+]/g, '');
-    if (!contactName.trim() || cleaned.length < 7) {
-      setContactError('Enter a valid name and phone number (at least 7 digits).');
+    if (!contactName.trim() || !/^\+?[1-9]\d{6,14}$/.test(cleaned)) {
+      setContactError('Enter a valid name and phone number with country code (e.g. +15550100).');
       return;
     }
-    const updated = [...contacts, { id: Date.now().toString(), name: contactName.trim(), phone: cleaned }];
+    let updated;
+    if (editingContactId) {
+      updated = contacts.map((c) => (c.id === editingContactId ? { ...c, name: contactName.trim(), phone: cleaned } : c));
+      setEditingContactId(null);
+    } else {
+      updated = [...contacts, { id: Date.now().toString(), name: contactName.trim(), phone: cleaned, isPrimary: contacts.length === 0 }];
+    }
     setContacts(updated);
     localStorage.setItem(CONTACTS_STORAGE_KEY, JSON.stringify(updated));
     setContactName('');
     setContactPhone('');
     setContactError('');
+  };
+
+  const handleTogglePrimary = (id) => {
+    const updated = contacts.map((c) => (c.id === id ? { ...c, isPrimary: !c.isPrimary } : c));
+    setContacts(updated);
+    localStorage.setItem(CONTACTS_STORAGE_KEY, JSON.stringify(updated));
   };
 
   const handleDeleteContact = (id) => {
@@ -424,14 +459,22 @@ export default function App() {
             <ShieldAlert size={22} color="#f43f5e" /> PRJ 542 — Safety Monitoring (Academic PoC)
           </h1>
           <small style={{ color: '#94a3b8' }}>
-            DB: {backendHealth.dbMode} | Socket: {socketConnected ? 'Connected' : 'Disconnected'}
+            DB: {backendHealth.dbMode} | Socket: {socketStatus}
           </small>
         </div>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', borderRadius: 999, fontSize: '0.8rem', backgroundColor: isOnline ? '#064e3b' : '#7f1d1d' }}>
             {isOnline ? <Wifi size={14} /> : <WifiOff size={14} />}
-            {isOnline ? 'Online' : 'Offline'}
+            {isOnline ? 'Internet: Online' : 'Internet: Offline'}
           </span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', borderRadius: 999, fontSize: '0.8rem', backgroundColor: backendHealth.status === 'ok' ? '#1e3a8a' : '#7c2d12' }}>
+            Backend: {backendHealth.status === 'ok' ? 'Connected' : 'Unreachable'}
+          </span>
+          {backendHealth.status !== 'ok' && (
+            <button onClick={fetchHealthAndIncidents} style={{ backgroundColor: '#334155', color: '#fff', border: 'none', borderRadius: 6, padding: '4px 10px', fontSize: '0.8rem', cursor: 'pointer' }}>
+              Retry
+            </button>
+          )}
           <button
             onClick={handleManualSOS}
             aria-label="Trigger Manual SOS"
@@ -531,7 +574,10 @@ export default function App() {
             <h2 style={{ margin: 0, fontSize: '1rem', display: 'flex', alignItems: 'center', gap: 6 }}>
               <Activity size={18} /> Telemetry & Location
             </h2>
-            <div>Pixel Velocity: <strong>{velocity} px/s</strong></div>
+            <div>Foreground: <strong>{personDetected ? 'Foreground Activity Detected' : 'No Foreground Activity'}</strong></div>
+            <div>Activity: <strong>{monitorState === 'WARNING' ? 'Warning awaiting confirmation' : activityState.replace(/_/g, ' ')}</strong></div>
+            <div>Classifier: <strong>Model unavailable (Experimental temporal heuristic)</strong></div>
+            <div>Motion Anomaly Score: <strong>{Math.round(detectionConfidence * 100)}%</strong> | Velocity: <strong>{velocity} px/s</strong></div>
             <div>Accelerometer: <strong>{motionSupported ? `${gForce} g` : 'Not supported on this device'}</strong></div>
             <div style={{ borderTop: '1px solid #334155', paddingTop: 10 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
@@ -553,6 +599,11 @@ export default function App() {
               <button onClick={handleSMSHandoff} style={{ backgroundColor: '#0284c7', color: '#fff', border: 'none', borderRadius: 6, padding: '8px 14px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
                 <PhoneCall size={16} /> Open SMS App (Prefilled)
               </button>
+              {smsPreview && (
+                <div style={{ marginTop: 8, fontSize: '0.75rem', color: '#94a3b8', wordBreak: 'break-all' }}>
+                  SMS URI generated. On desktop, copy/open on a mobile device if no SMS app is registered.
+                </div>
+              )}
             </div>
           </section>
         </main>
@@ -564,7 +615,7 @@ export default function App() {
           <p style={{ fontSize: '0.85rem', color: '#94a3b8' }}>
             Contacts are stored locally in your browser&apos;s <code>localStorage</code> and used only to prefill your device&apos;s native SMS app.
           </p>
-          <form onSubmit={handleAddContact} style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+          <form onSubmit={handleSaveContact} style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
             <input
               type="text"
               placeholder="Contact Name"
@@ -580,17 +631,27 @@ export default function App() {
               style={{ padding: 8, borderRadius: 6, border: '1px solid #475569', backgroundColor: '#0f172a', color: '#fff' }}
             />
             <button type="submit" style={{ backgroundColor: '#2563eb', color: '#fff', border: 'none', borderRadius: 6, padding: '8px 14px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4 }}>
-              <Plus size={16} /> Add
+              <Plus size={16} /> {editingContactId ? 'Update' : 'Add'}
             </button>
           </form>
           {contactError && <p style={{ color: '#fca5a5', fontSize: '0.85rem' }}>{contactError}</p>}
           <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
             {contacts.map((c) => (
-              <li key={c.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', backgroundColor: '#0f172a', padding: '8px 12px', borderRadius: 6 }}>
-                <span><strong>{c.name}</strong> — {c.phone}</span>
-                <button onClick={() => handleDeleteContact(c.id)} aria-label={`Delete ${c.name}`} style={{ background: 'none', border: 'none', color: '#f87171', cursor: 'pointer' }}>
-                  <Trash2 size={16} />
-                </button>
+              <li key={c.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', backgroundColor: '#0f172a', padding: '8px 12px', borderRadius: 6, gap: 8, flexWrap: 'wrap' }}>
+                <span>
+                  <strong>{c.name}</strong> — {c.phone} {c.isPrimary && <em style={{ color: '#38bdf8', fontSize: '0.8rem' }}>(Primary)</em>}
+                </span>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button onClick={() => handleTogglePrimary(c.id)} style={{ backgroundColor: '#334155', color: '#fff', border: 'none', borderRadius: 4, padding: '4px 8px', fontSize: '0.75rem', cursor: 'pointer' }}>
+                    {c.isPrimary ? 'Unset Primary' : 'Set Primary'}
+                  </button>
+                  <button onClick={() => { setEditingContactId(c.id); setContactName(c.name); setContactPhone(c.phone); }} style={{ backgroundColor: '#334155', color: '#fff', border: 'none', borderRadius: 4, padding: '4px 8px', fontSize: '0.75rem', cursor: 'pointer' }}>
+                    Edit
+                  </button>
+                  <button onClick={() => handleDeleteContact(c.id)} aria-label={`Delete ${c.name}`} style={{ background: 'none', border: 'none', color: '#f87171', cursor: 'pointer' }}>
+                    <Trash2 size={16} />
+                  </button>
+                </div>
               </li>
             ))}
           </ul>

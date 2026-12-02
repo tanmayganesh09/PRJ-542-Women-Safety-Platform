@@ -8,6 +8,7 @@ import os
 import time
 import uuid
 import threading
+from collections import deque
 import cv2
 import numpy as np
 import requests
@@ -85,6 +86,7 @@ def main():
 
     old_gray = cv2.cvtColor(cv2.resize(old_frame, (640, 480)), cv2.COLOR_BGR2GRAY)
     last_alert_time = 0.0
+    temporal_window = deque(maxlen=8)
 
     try:
         while cap.isOpened():
@@ -95,8 +97,10 @@ def main():
             frame_gray = cv2.cvtColor(frame_resized, cv2.COLOR_BGR2GRAY)
 
             is_anomaly, reason, mask = analyze_optical_flow(old_gray, frame_gray)
+            temporal_window.append(bool(is_anomaly))
+            sustained = sum(temporal_window) >= 5
             now = time.time()
-            if is_anomaly:
+            if sustained:
                 frame_resized[mask] = [0, 0, 255]
                 if now - last_alert_time > COOLDOWN_SECONDS:
                     last_alert_time = now
