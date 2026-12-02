@@ -1,46 +1,36 @@
-# PRJ 542 Platform Blueprint
+# PRJ 542 — Women Safety Monitoring & Emergency Response Platform (Academic PoC)
 
-## System Overview
-PRJ 542 is an autonomous, multi-protocol emergency response and women's safety platform aligned with UN Sustainable Development Goal 5 (Gender Equality). The architecture bridges computer vision edge detection, mobile PWA client monitoring with Web Bluetooth peripheral triggers, zero-connectivity local evidence vaults, and multi-protocol distress routing (WebSocket, HTTP REST, IndexedDB, and cellular SMS).
+An academic proof-of-concept Progressive Web Application (PWA) for personal safety monitoring, manual SOS dispatch, offline-first incident queuing, and real-time incident updates.
 
+## Tech Stack
+- **Frontend (`frontend/frontend/`)**: React 19, Vite 8, `socket.io-client`, `idb` (IndexedDB), `lucide-react`
+- **Backend (`backend/`)**: Node.js, Express 5, Socket.IO 4, Mongoose 9, `mongodb-memory-server`
+- **Optional CV Engine (`cv_engine/`)**: Python, OpenCV (Farnebäck optical flow), Flask
+
+## Windows Setup & Run Instructions
+
+```powershell
+# 1. Install dependencies
+npm --prefix backend ci
+npm --prefix frontend/frontend ci
+
+# 2. Start Backend (http://127.0.0.1:5005)
+npm --prefix backend start
+
+# 3. Start Frontend (https://localhost:5173)
+npm --prefix frontend/frontend run dev
 ```
- ┌──────────────────────────────────────────────────────────────┐
- │                      PRJ 542 ECOSYSTEM                       │
- └──────────────────────────────────────────────────────────────┘
-                                │
-        ┌───────────────────────┼───────────────────────┐
-        ▼                       ▼                       ▼
- ┌──────────────┐        ┌──────────────┐        ┌──────────────┐
- │  cv_engine   │        │   backend    │        │   frontend   │
- │ (OpenCV Edge)│───────▶│ (Node/Socket)│◀───────│  (React PWA) │
- └──────────────┘        └──────────────┘        └──────────────┘
-                                                        │
-                                                        ▼
-                                                 ┌──────────────┐
-                                                 │ IndexedDB &  │
-                                                 │ Native SMS   │
-                                                 └──────────────┘
+
+## Verification Commands
+```powershell
+npm --prefix backend test
+npm --prefix frontend/frontend run lint
+npm --prefix frontend/frontend run build
 ```
 
-## Subdirectories & System Boundaries
-- [backend](./backend/README.md) - Express 5, Socket.io, In-Memory MongoDB telemetry aggregation, local subnet ICMP ping scanner, and offline sync endpoint.
-- [cv_engine](./cv_engine/README.md) - OpenCV Farneback optical flow engine with localized strike detection and camera motion compensation filtering.
-- [frontend/frontend](./frontend/frontend/README.md) - React 19/Vite 8 Progressive Web App with Web Bluetooth wearable pairing, WASM frame analysis, IndexedDB continuous 5s video chunk vault, and cellular SMS fallback.
-- [contracts](./contracts/README.md) - Solidity `SafetyRegistry` smart contract for immutable incident anchoring.
-
-## Global Invariants
-- **Zero Data Loss on Network Drop**: Whenever internet connectivity is lost, the frontend MUST immediately buffer telemetry and video chunks into IndexedDB and route emergency alerts through the native cellular `sms:` protocol.
-- **Auto-Sync Flush Idempotency**: Offline records must be flushed to `/api/v1/sync-offline-logs` upon network reconnection and purged from local storage only upon HTTP 200 acknowledgment.
-- **iOS WebKit Track Safety**: All `MediaStreamTrack` instances must be cleanly terminated before sensor switching or component unmounting to prevent WebKit hardware collision and Safari browser crashes on iOS 15+.
-- **Backend Route Integrity**: Express routes `/api/v1/trigger-alert`, `/api/v1/scan-subnet`, and `/api/v1/sync-offline-logs` must remain stable and preserved without breaking changes.
-
-## Global Side Effects
-- Local webcam hardware access via browser `getUserMedia` and OpenCV `VideoCapture`.
-- Local network ICMP ping execution during subnet discovery scans.
-- Native mobile OS SMS application handoff via `sms:` URI scheme.
-- In-memory database persistence via MongoDB Memory Server.
-
-## System Verification
-- Backend Verification: `node backend/server.js`
-- Frontend Build Verification: `npm --prefix frontend/frontend run build`
-- Computer Vision Verification: `py cv_engine/detector.py`
+## Key Documentation
+- [Architecture](docs/ARCHITECTURE.md)
+- [Demo Guide](docs/DEMO_GUIDE.md)
+- [Deployment Guide](docs/DEPLOYMENT_GUIDE.md)
+- [Test Report](docs/TEST_REPORT.md)
+- [Aligned Report Summary](docs/FINAL_REPORT_ALIGNED.md)

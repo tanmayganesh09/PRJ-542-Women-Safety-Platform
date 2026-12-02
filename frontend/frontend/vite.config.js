@@ -7,6 +7,14 @@ export default defineConfig({
   plugins: [react(), basicSsl()],
   server: {
     host: true,
-    port: 5173
+    port: 5173,
+    proxy: {
+      '/health': 'http://127.0.0.1:5005',
+      '/api': 'http://127.0.0.1:5005',
+      '/socket.io': {
+        target: 'http://127.0.0.1:5005',
+        ws: true
+      }
+    }
   }
 })

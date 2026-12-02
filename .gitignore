@@ -6,3 +6,12 @@ __pycache__/
 *.pyc
 mobile/
 .DS_Store
+# Local environment files and secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies and Python cache
+**/node_modules/
+**/__pycache__/
+*.py[cod]

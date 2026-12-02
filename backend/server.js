@@ -1,196 +1,294 @@
 const express = require('express');
 const http = require('http');
+const crypto = require('crypto');
 const { Server } = require('socket.io');
 const cors = require('cors');
 const dotenv = require('dotenv');
 const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
-const { exec } = require('child_process');
+const ping = require('ping');
 
-let ping;
-try {
-  ping = require('ping');
-} catch (e) {
-  // Built-in fallback wrapper with the same API if ping package is not yet resolved
-  ping = {
-    promise: {
-      probe: (ip, opts = {}) => new Promise((resolve) => {
-        const timeout = opts.timeout ? opts.timeout * 1000 : 1000;
-        const cmd = process.platform === 'win32'
-          ? `ping -n 1 -w ${timeout} ${ip}`
-          : `ping -c 1 -W ${Math.ceil(timeout / 1000)} ${ip}`;
-        exec(cmd, (err) => {
-          resolve({ alive: !err });
-        });
-      })
-    }
-  };
-}
-
-const User = require('./models/User');
 const Incident = require('./models/Incident');
 const EvidenceChunk = require('./models/EvidenceChunk');
 
 dotenv.config();
 
+const PORT = Number(process.env.PORT) || 5005;
+const DEFAULT_ORIGINS = 'http://localhost:5173,http://127.0.0.1:5173,https://localhost:5173';
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || DEFAULT_ORIGINS)
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 const app = express();
-app.use(cors({ origin: '*' }));
-app.use(express.json({ limit: '100mb' })); // High limit for encrypted video chunks
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin || ALLOWED_ORIGINS.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error('Origin not allowed by CORS'));
+  }
+}));
+app.use(express.json({ limit: '15mb' }));
 
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: '*' } });
+const io = new Server(server, {
+  cors: { origin: ALLOWED_ORIGINS, methods: ['GET', 'POST'] }
+});
 
-const PORT = process.env.PORT || 5005;
+let dbReady = false;
+let isPersistentDb = false;
 
-// Boot In-Memory MongoDB Engine
-const connectDB = async () => {
-  try {
-    const mongoServer = await MongoMemoryServer.create();
-    const uri = mongoServer.getUri();
-    await mongoose.connect(uri);
-    console.log('[PRJ 542 Backend] In-Memory MongoDB online.');
-  } catch (err) {
-    console.error('[DATABASE ERROR]', err.message);
+async function connectDB() {
+  const configuredUri = process.env.MONGODB_URI && process.env.MONGODB_URI.trim();
+  if (configuredUri) {
+    await mongoose.connect(configuredUri);
+    isPersistentDb = true;
+    dbReady = true;
+    console.log('[PRJ 542 Backend] Connected to configured persistent MongoDB.');
+    return;
   }
-};
-connectDB();
+  const mongoServer = await MongoMemoryServer.create();
+  await mongoose.connect(mongoServer.getUri());
+  isPersistentDb = false;
+  dbReady = true;
+  console.log('[PRJ 542 Backend] In-Memory Demo MongoDB online (ephemeral across restarts).');
+}
 
-// Subnet IP Discovery Endpoint (Probes first 20 local IPs for quick execution)
-app.get('/api/v1/scan-subnet', async (req, res) => {
+function normalizeLocation(raw = {}) {
+  const lat = raw.latitude !== undefined && raw.latitude !== null && raw.latitude !== ''
+    ? Number(raw.latitude)
+    : null;
+  const lon = raw.longitude !== undefined && raw.longitude !== null && raw.longitude !== ''
+    ? Number(raw.longitude)
+    : null;
+  const acc = raw.accuracy !== undefined && raw.accuracy !== null && raw.accuracy !== ''
+    ? Number(raw.accuracy)
+    : null;
+
+  const validCoords = Number.isFinite(lat) && Number.isFinite(lon)
+    && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
+
+  if (!validCoords) {
+    return { latitude: null, longitude: null, accuracy: null, status: 'UNAVAILABLE' };
+  }
+
+  const allowedStatus = ['LIVE', 'LAST_KNOWN', 'UNAVAILABLE'];
+  const status = allowedStatus.includes(raw.locationStatus) ? raw.locationStatus : 'LIVE';
+  return {
+    latitude: lat,
+    longitude: lon,
+    accuracy: Number.isFinite(acc) ? acc : null,
+    status
+  };
+}
+
+async function createAndBroadcastIncident(payload, { broadcast = true } = {}) {
+  const eventId = (payload.eventId && String(payload.eventId).trim()) || crypto.randomUUID();
+  const existing = await Incident.findOne({ eventId });
+  if (existing) {
+    return { incident: existing, deduplicated: true };
+  }
+
+  const location = normalizeLocation({
+    latitude: payload.latitude ?? payload.coords?.latitude,
+    longitude: payload.longitude ?? payload.coords?.longitude,
+    accuracy: payload.accuracy ?? payload.coords?.accuracy,
+    locationStatus: payload.locationStatus ?? payload.coords?.status
+  });
+
+  const incident = await Incident.create({
+    eventId,
+    userId: String(payload.userId).trim(),
+    source: String(payload.source || 'WEB_PWA').trim(),
+    threatType: String(payload.threatType || payload.eventType).trim(),
+    severity: ['INFO', 'WARNING', 'CRITICAL'].includes(payload.severity) ? payload.severity : 'CRITICAL',
+    details: payload.details ? String(payload.details).slice(0, 500) : '',
+    location,
+    status: 'TRIGGERED',
+    timestamp: payload.timestamp ? new Date(payload.timestamp) : new Date()
+  });
+
+  if (broadcast) {
+    io.emit('AUTOMATIC_THREAT_ALERT', {
+      alertId: incident._id.toString(),
+      eventId: incident.eventId,
+      userId: incident.userId,
+      source: incident.source,
+      threatType: incident.threatType,
+      severity: incident.severity,
+      details: incident.details,
+      latitude: incident.location.latitude,
+      longitude: incident.location.longitude,
+      accuracy: incident.location.accuracy,
+      locationStatus: incident.location.status,
+      status: incident.status,
+      timestamp: incident.timestamp,
+      blockchainStatus: 'NOT_CONFIGURED'
+    });
+  }
+
+  return { incident, deduplicated: false };
+}
+
+app.get('/health', (req, res) => {
+  res.status(dbReady ? 200 : 503).json({
+    status: dbReady ? 'ok' : 'starting',
+    dbReady,
+    dbMode: isPersistentDb ? 'persistent' : 'in-memory-demo',
+    persistent: isPersistentDb,
+    blockchain: 'NOT_CONFIGURED'
+  });
+});
+
+app.get('/api/v1/incidents', async (req, res) => {
   try {
-    const subnetBase = req.query.subnet || '192.168.0.';
+    const incidents = await Incident.find().sort({ timestamp: -1 }).limit(50).lean();
+    res.json({ success: true, incidents });
+  } catch (err) {
+    res.status(500).json({ success: false, error: 'Failed to fetch incidents' });
+  }
+});
+
+app.get('/api/v1/scan-subnet', async (req, res) => {
+  if (process.env.ENABLE_SUBNET_SCAN !== 'true') {
+    return res.status(403).json({
+      success: false,
+      error: 'Subnet scanning is disabled by default. Set ENABLE_SUBNET_SCAN=true to enable.',
+      activeNodes: []
+    });
+  }
+
+  const subnetBase = String(req.query.subnet || '192.168.0.');
+  if (!/^(\d{1,3}\.){3}$/.test(subnetBase)) {
+    return res.status(400).json({ success: false, error: 'Invalid subnet prefix', activeNodes: [] });
+  }
+
+  try {
     const activeNodes = [];
-    
-    // Probing first 20 local IPs for quick execution
-    for (let i = 1; i <= 20; i++) {
+    for (let i = 1; i <= 10; i++) {
       const ip = `${subnetBase}${i}`;
       const probe = await ping.promise.probe(ip, { timeout: 1 });
       if (probe.alive) activeNodes.push(ip);
     }
     res.json({ success: true, activeNodes });
   } catch (err) {
-    console.error('[SUBNET SCAN ERROR]', err);
-    res.status(500).json({ success: false, error: err.message, activeNodes: [] });
+    res.status(500).json({ success: false, error: 'Subnet scan failed', activeNodes: [] });
   }
 });
 
-// Offline Sync Endpoint: Persists both Incidents AND Evidence Chunks
 app.post('/api/v1/sync-offline-logs', async (req, res) => {
   try {
-    const { incidents, videoChunks } = req.body;
+    const { incidents, videoChunks } = req.body || {};
     let savedIncidents = 0;
+    let deduplicatedCount = 0;
+    const acknowledgedEventIds = [];
     let savedChunks = 0;
 
-    // 1. Persist offline incidents into MongoDB
-    if (incidents && Array.isArray(incidents)) {
+    if (Array.isArray(incidents)) {
       for (const inc of incidents) {
-        try {
-          await Incident.create({
-            userId: inc.userId || 'OFFLINE_SYNC_NODE',
-            threatType: inc.eventType || inc.threatType || 'OFFLINE_DISTRESS_LOG',
-            location: {
-              latitude: inc.coords?.latitude || inc.latitude || '13.0244',
-              longitude: inc.coords?.longitude || inc.longitude || '77.6051'
-            },
-            status: 'RESOLVED',
-            timestamp: inc.timestamp ? new Date(inc.timestamp) : new Date()
-          });
-          savedIncidents++;
-        } catch (dbErr) {
-          console.warn('[SYNC INCIDENT DB ERROR]:', dbErr.message);
-        }
+        if (!inc || (!inc.eventType && !inc.threatType)) continue;
+        const { incident, deduplicated } = await createAndBroadcastIncident({
+          eventId: inc.eventId || inc.uuid,
+          userId: inc.userId || 'OFFLINE_SYNC_NODE',
+          source: inc.source || 'OFFLINE_SYNC',
+          threatType: inc.eventType || inc.threatType,
+          severity: inc.severity || 'CRITICAL',
+          details: inc.details || 'Synced from offline queue',
+          coords: inc.coords,
+          latitude: inc.latitude,
+          longitude: inc.longitude,
+          accuracy: inc.accuracy,
+          locationStatus: inc.locationStatus,
+          timestamp: inc.timestamp
+        }, { broadcast: false });
+
+        acknowledgedEventIds.push(incident.eventId);
+        if (deduplicated) deduplicatedCount++;
+        else savedIncidents++;
       }
     }
 
-    // 2. Persist encrypted video chunks into MongoDB EvidenceChunk collection
-    if (videoChunks && Array.isArray(videoChunks)) {
+    if (Array.isArray(videoChunks)) {
       for (const chunk of videoChunks) {
-        try {
-          const chunkUuid = chunk.uuid || `chunk-${chunk.id || Date.now()}-${Math.random()}`;
-          await EvidenceChunk.findOneAndUpdate(
-            { uuid: chunkUuid },
-            {
-              chunkId: chunk.id,
-              uuid: chunkUuid,
-              timestamp: chunk.timestamp ? new Date(chunk.timestamp) : new Date(),
-              mimeType: chunk.mimeType || 'video/webm',
-              size: chunk.size || 0,
-              isInitSegment: Boolean(chunk.isInitSegment),
-              iv: chunk.iv || '',
-              ciphertext: chunk.ciphertext || ''
-            },
-            { upsert: true, returnDocument: 'after' }
-          );
-          savedChunks++;
-        } catch (chunkErr) {
-          console.warn('[SYNC CHUNK DB ERROR]:', chunkErr.message);
-        }
+        if (!chunk || !chunk.uuid) continue;
+        await EvidenceChunk.findOneAndUpdate(
+          { uuid: String(chunk.uuid) },
+          {
+            chunkId: chunk.id,
+            uuid: String(chunk.uuid),
+            timestamp: chunk.timestamp ? new Date(chunk.timestamp) : new Date(),
+            mimeType: chunk.mimeType || 'video/webm',
+            size: Number(chunk.size) || 0,
+            isInitSegment: Boolean(chunk.isInitSegment),
+            iv: chunk.iv || '',
+            ciphertext: chunk.ciphertext || ''
+          },
+          { upsert: true, returnDocument: 'after' }
+        );
+        savedChunks++;
       }
     }
 
-    console.log(`[SYNC ENGINE] Successfully anchored ${savedIncidents} incidents and ${savedChunks} encrypted video chunks.`);
     res.json({
       status: 'SUCCESS_ANCHORED',
       syncedCount: savedIncidents,
+      deduplicatedCount,
+      acknowledgedEventIds,
       chunkCount: savedChunks
     });
   } catch (err) {
-    console.error('[SYNC ENGINE ERROR]', err);
-    res.status(500).json({ status: 'SYNC_FAILED', error: err.message });
+    res.status(500).json({ status: 'SYNC_FAILED', error: 'Offline sync failed' });
   }
 });
 
-// Autonomous Trigger Endpoint (Called by CV Engine detector.py or Manual SOS)
 app.post('/api/v1/trigger-alert', async (req, res) => {
   try {
-    const { userId, threatType, eventType, latitude, longitude, velocity, details } = req.body;
-    
-    // 1. Store in MongoDB
-    const resolvedType = threatType || eventType || 'AUTONOMOUS_HUMAN_THREAT_DETECTED';
-    const incident = await Incident.create({
-      userId: userId || 'CV_VISION_NODE_01',
-      threatType: resolvedType,
-      location: { latitude: latitude || '13.0244', longitude: longitude || '77.6051' }
-    });
+    const body = req.body || {};
+    const userId = body.userId ? String(body.userId).trim() : '';
+    const threatType = (body.threatType || body.eventType) ? String(body.threatType || body.eventType).trim() : '';
 
-    const alertPayload = {
-      alertId: incident._id.toString(),
-      threatType: incident.threatType,
-      latitude: incident.location.latitude,
-      longitude: incident.location.longitude,
-      velocity: velocity || 0,
-      details: details || '',
-      timestamp: incident.timestamp,
-      blockchainStatus: 'ANCHORED_TO_SAFETY_REGISTRY_CONTRACT'
-    };
+    if (!userId || !threatType) {
+      return res.status(400).json({
+        success: false,
+        error: 'Validation failed: userId and threatType are required.'
+      });
+    }
 
-    console.log(`[CV ALERT DISPATCHED] ID: ${incident._id} | Type: ${incident.threatType}`);
+    const { incident, deduplicated } = await createAndBroadcastIncident({
+      ...body,
+      userId,
+      threatType
+    }, { broadcast: true });
 
-    // 2. Broadcast immediately to all connected Frontend instances (Web & Mobile)
-    io.emit('AUTOMATIC_THREAT_ALERT', alertPayload);
-
-    res.status(200).json({
+    res.status(deduplicated ? 200 : 201).json({
       success: true,
-      message: 'Distress signal received, broadcasted live, and anchored.',
-      alertId: incident._id
+      deduplicated,
+      message: deduplicated
+        ? 'Duplicate eventId ignored (idempotent).'
+        : 'Distress signal received and broadcasted.',
+      alertId: incident._id,
+      eventId: incident.eventId,
+      locationStatus: incident.location.status,
+      blockchainStatus: 'NOT_CONFIGURED'
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ success: false, error: 'Failed to process alert' });
   }
 });
 
-// WebSocket Connection Handler
 io.on('connection', (socket) => {
   console.log('[WEBSOCKET] Client connected:', socket.id);
-
-  socket.on('THREAT_DISPATCH', (data) => {
-    console.log('[WEBSOCKET THREAT_DISPATCH]:', data);
-    io.emit('AUTOMATIC_THREAT_ALERT', data);
-  });
-
   socket.on('disconnect', () => console.log('[WEBSOCKET] Client disconnected:', socket.id));
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`PRJ 542 Node.js Server running on port ${PORT}`);
-});
+connectDB()
+  .then(() => {
+    server.listen(PORT, '0.0.0.0', () => {
+      console.log(`PRJ 542 Node.js Server running on port ${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error('[DATABASE FATAL]', err.message);
+    process.exit(1);
+  });
