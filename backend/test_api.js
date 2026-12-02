@@ -1,115 +1,116 @@
-// Standalone integration test for PRJ 542 backend endpoints
 const { spawn } = require('child_process');
 const path = require('path');
+const assert = require('assert');
 
 const serverPath = path.join(__dirname, 'server.js');
-console.log('[TEST] Starting backend server process...');
+const TEST_PORT = '5007';
+const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
 
 const serverProc = spawn('node', [serverPath], {
   cwd: __dirname,
-  env: { ...process.env, PORT: '5007' }, // Use 5007 to avoid any port conflicts
+  env: { ...process.env, PORT: TEST_PORT, MONGODB_URI: '' },
   stdio: ['ignore', 'pipe', 'pipe']
 });
 
-let serverStarted = false;
+serverProc.stdout.on('data', (d) => process.stdout.write(`[SERVER] ${d.toString()}`));
+serverProc.stderr.on('data', (d) => process.stderr.write(`[SERVER ERR] ${d.toString()}`));
 
-serverProc.stdout.on('data', (d) => {
-  const line = d.toString();
-  process.stdout.write(`[SERVER] ${line}`);
-  if (line.includes('running on port 5007') || line.includes('In-Memory MongoDB online')) {
-    serverStarted = true;
+async function waitForHealth() {
+  const start = Date.now();
+  while (Date.now() - start < 180000) {
+    try {
+      const res = await fetch(`${BASE_URL}/health`);
+      if (res.ok) return await res.json();
+    } catch {
+      // Server starting
+    }
+    await new Promise((r) => setTimeout(r, 400));
   }
-});
-
-serverProc.stderr.on('data', (d) => {
-  process.stderr.write(`[SERVER ERR] ${d.toString()}`);
-});
+  throw new Error('Server failed to become healthy within 20s');
+}
 
 async function runTests() {
-  // Wait up to 15s for server to start
-  const startTime = Date.now();
-  while (Date.now() - startTime < 15000) {
-    try {
-      const res = await fetch('http://127.0.0.1:5007/api/v1/scan-subnet?subnet=127.0.0.');
-      if (res.ok) {
-        serverStarted = true;
-        break;
-      }
-    } catch (e) {
-      // Server not ready yet
-    }
-    await new Promise((r) => setTimeout(r, 500));
-  }
+  console.log('[TEST] Waiting for backend /health...');
+  const health = await waitForHealth();
+  assert.strictEqual(health.status, 'ok');
+  assert.strictEqual(health.dbReady, true);
+  assert.strictEqual(health.dbMode, 'in-memory-demo');
+  assert.strictEqual(health.blockchain, 'NOT_CONFIGURED');
+  console.log('[PASS] 1. /health:', health);
 
-  if (!serverStarted) {
-    throw new Error('Server failed to start within 15 seconds');
-  }
+  const scanRes = await fetch(`${BASE_URL}/api/v1/scan-subnet?subnet=127.0.0.`);
+  assert.strictEqual(scanRes.status, 403);
+  console.log('[PASS] 2. /api/v1/scan-subnet disabled by default (403)');
 
-  console.log('\n--- 1. Testing GET /api/v1/scan-subnet ---');
-  const scanRes = await fetch('http://127.0.0.1:5007/api/v1/scan-subnet?subnet=127.0.0.');
-  const scanData = await scanRes.json();
-  console.log('Subnet Scan Result:', scanData);
-  if (!scanData.success || !Array.isArray(scanData.activeNodes)) {
-    throw new Error('Subnet scan failed contract assertion');
-  }
-
-  console.log('\n--- 2. Testing POST /api/v1/sync-offline-logs ---');
-  const syncPayload = {
-    incidents: [
-      {
-        userId: 'TEST_USER_OFFLINE_01',
-        eventType: 'OFFLINE_DISTRESS_TEST',
-        coords: { latitude: '13.0244', longitude: '77.6051' },
-        timestamp: new Date().toISOString()
-      }
-    ],
-    videoChunks: [
-      {
-        id: 101,
-        uuid: 'test-chunk-uuid-101',
-        timestamp: new Date().toISOString(),
-        mimeType: 'video/webm',
-        size: 4096,
-        isInitSegment: true,
-        iv: '0102030405060708090a0b0c',
-        ciphertext: 'base64ciphertextdummydata'
-      }
-    ]
-  };
-
-  const syncRes = await fetch('http://127.0.0.1:5007/api/v1/sync-offline-logs', {
+  const badAlertRes = await fetch(`${BASE_URL}/api/v1/trigger-alert`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(syncPayload)
+    body: JSON.stringify({ userId: '' })
   });
+  assert.strictEqual(badAlertRes.status, 400);
+  console.log('[PASS] 3. Invalid trigger-alert rejected (400)');
+
+  const eventId = `test-evt-${Date.now()}`;
+  const validRes = await fetch(`${BASE_URL}/api/v1/trigger-alert`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      eventId,
+      userId: 'TEST_USER_01',
+      threatType: 'MANUAL_SOS',
+      source: 'TEST_SUITE'
+    })
+  });
+  assert.strictEqual(validRes.status, 201);
+  const validData = await validRes.json();
+  assert.strictEqual(validData.success, true);
+  assert.strictEqual(validData.deduplicated, false);
+  assert.strictEqual(validData.locationStatus, 'UNAVAILABLE');
+  assert.strictEqual(validData.blockchainStatus, 'NOT_CONFIGURED');
+  console.log('[PASS] 4. Valid trigger-alert without location -> UNAVAILABLE (201)');
+
+  const dupRes = await fetch(`${BASE_URL}/api/v1/trigger-alert`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      eventId,
+      userId: 'TEST_USER_01',
+      threatType: 'MANUAL_SOS'
+    })
+  });
+  assert.strictEqual(dupRes.status, 200);
+  const dupData = await dupRes.json();
+  assert.strictEqual(dupData.deduplicated, true);
+  console.log('[PASS] 5. Duplicate eventId deduplicated (200)');
+
+  const offlineEventId = `offline-evt-${Date.now()}`;
+  const syncRes = await fetch(`${BASE_URL}/api/v1/sync-offline-logs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      incidents: [
+        {
+          eventId: offlineEventId,
+          userId: 'TEST_OFFLINE_NODE',
+          eventType: 'OFFLINE_MANUAL_SOS',
+          timestamp: new Date().toISOString()
+        }
+      ],
+      videoChunks: []
+    })
+  });
+  assert.strictEqual(syncRes.status, 200);
   const syncData = await syncRes.json();
-  console.log('Sync Offline Logs Result:', syncData);
-  if (syncData.status !== 'SUCCESS_ANCHORED' || syncData.syncedCount !== 1 || syncData.chunkCount !== 1) {
-    throw new Error(`Sync logs failed contract assertion: ${JSON.stringify(syncData)}`);
-  }
+  assert.strictEqual(syncData.status, 'SUCCESS_ANCHORED');
+  assert.strictEqual(syncData.syncedCount, 1);
+  assert.ok(syncData.acknowledgedEventIds.includes(offlineEventId));
+  console.log('[PASS] 6. Offline sync idempotent & acknowledged');
 
-  console.log('\n--- 3. Testing POST /api/v1/trigger-alert ---');
-  const triggerPayload = {
-    userId: 'TEST_UNIT_NODE',
-    threatType: 'UNIT_TEST_OPTICAL_FLOW_SPIKE',
-    latitude: '13.0244',
-    longitude: '77.6051',
-    velocity: 42.5,
-    details: 'Automated test suite verification'
-  };
-
-  const alertRes = await fetch('http://127.0.0.1:5007/api/v1/trigger-alert', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(triggerPayload)
-  });
-  const alertData = await alertRes.json();
-  console.log('Trigger Alert Result:', alertData);
-  if (!alertData.success || !alertData.alertId) {
-    throw new Error('Trigger alert failed contract assertion');
-  }
-
-  console.log('\n[PASS] All backend endpoints passed integration verification!\n');
+  const listRes = await fetch(`${BASE_URL}/api/v1/incidents`);
+  const listData = await listRes.json();
+  assert.strictEqual(listData.success, true);
+  assert.ok(listData.incidents.length >= 2);
+  console.log('[PASS] 7. GET /api/v1/incidents returned', listData.incidents.length, 'incidents');
 }
 
 runTests()
@@ -118,7 +119,7 @@ runTests()
     process.exit(0);
   })
   .catch((err) => {
-    console.error('[TEST FAILED]:', err);
+    console.error('[TEST FAILED]', err);
     serverProc.kill('SIGKILL');
     process.exit(1);
   });

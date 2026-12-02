@@ -11,7 +11,7 @@ export const STORES = {
 
 export async function initDB() {
   return openDB(DB_NAME, DB_VERSION, {
-    upgrade(db, oldVersion, newVersion, transaction) {
+    upgrade(db) {
       // 1. Incidents Store
       if (!db.objectStoreNames.contains(STORES.INCIDENTS)) {
         db.createObjectStore(STORES.INCIDENTS, { keyPath: 'id', autoIncrement: true });
@@ -47,12 +47,26 @@ export async function getVaultAuth() {
 // Save an incident record to IndexedDB
 export async function saveIncidentOffline(incidentData) {
   const db = await initDB();
+  const eventId = incidentData.eventId || (crypto.randomUUID ? crypto.randomUUID() : `inc-${Date.now()}-${Math.random()}`);
   const record = {
     ...incidentData,
-    uuid: crypto.randomUUID ? crypto.randomUUID() : `inc-${Date.now()}-${Math.random()}`,
+    eventId,
+    uuid: eventId,
+    syncStatus: 'PENDING',
     timestamp: incidentData.timestamp || Date.now()
   };
   return await db.add(STORES.INCIDENTS, record);
+}
+
+export async function getPendingIncidents() {
+  const db = await initDB();
+  return await db.getAll(STORES.INCIDENTS);
+}
+
+export async function clearAllLocalData() {
+  const db = await initDB();
+  await db.clear(STORES.INCIDENTS);
+  await db.clear(STORES.EVIDENCE_CHUNKS);
 }
 
 // Save an encrypted video chunk into the Evidence Vault with Circular FIFO pruning
@@ -141,21 +155,20 @@ function arrayBufferToBase64(buffer) {
 }
 
 // Idempotent sync flushing: transmits in-flight IDs and deletes ONLY those IDs
-export async function syncStoredIncidents() {
-  if (!navigator.onLine) return;
+export async function syncStoredIncidents(apiBaseUrl) {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { syncedCount: 0, pendingCount: 0, status: 'OFFLINE' };
+  }
   const db = await initDB();
 
   const incidents = await db.getAll(STORES.INCIDENTS);
   const chunks = await db.getAll(STORES.EVIDENCE_CHUNKS);
 
   if ((!incidents || incidents.length === 0) && (!chunks || chunks.length === 0)) {
-    return;
+    return { syncedCount: 0, pendingCount: 0, status: 'EMPTY' };
   }
 
-  const incidentIds = incidents.map(i => i.id);
   const chunkIds = chunks.map(c => c.id);
-
-  // Convert chunk ArrayBuffers into serialized JSON format safely
   const serializedChunks = chunks.map(c => ({
     id: c.id,
     uuid: c.uuid,
@@ -173,53 +186,49 @@ export async function syncStoredIncidents() {
     videoChunks: serializedChunks
   };
 
-  const hostsToTry = [];
-  if (typeof window !== 'undefined' && window.location.hostname) {
-    hostsToTry.push(window.location.hostname);
-  }
-  if (!hostsToTry.includes('192.168.0.106')) {
-    hostsToTry.push('192.168.0.106');
-  }
-  if (!hostsToTry.includes('localhost') && !hostsToTry.includes('127.0.0.1')) {
-    hostsToTry.push('localhost');
-  }
+  const baseUrl = apiBaseUrl
+    || import.meta.env?.VITE_API_BASE_URL
+    || (typeof window !== 'undefined' ? `${window.location.protocol}//${window.location.hostname}:5005` : 'http://localhost:5005');
 
-  let syncSuccessful = false;
+  try {
+    const response = await fetch(`${baseUrl}/api/v1/sync-offline-logs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
 
-  for (const host of hostsToTry) {
-    try {
-      const response = await fetch(`http://${host}:5005/api/v1/sync-offline-logs`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-
-      if (response.ok) {
-        const result = await response.json();
-        console.log(`[OFFLINE SYNC] Uploaded ${result.syncedCount} incidents and ${result.chunkCount || 0} chunks.`);
-
-        // ID-targeted deletion: Delete ONLY the successfully uploaded records
-        const txInc = db.transaction(STORES.INCIDENTS, 'readwrite');
-        for (const id of incidentIds) {
-          await txInc.store.delete(id);
-        }
-        await txInc.done;
-
-        const txChk = db.transaction(STORES.EVIDENCE_CHUNKS, 'readwrite');
-        for (const id of chunkIds) {
-          await txChk.store.delete(id);
-        }
-        await txChk.done;
-
-        syncSuccessful = true;
-        break;
-      }
-    } catch (err) {
-      // Continue to next host attempt
+    if (!response.ok) {
+      return { syncedCount: 0, pendingCount: incidents.length, status: 'FAILED' };
     }
-  }
 
-  if (!syncSuccessful) {
-    console.error('[OFFLINE SYNC] Upload failed across all targets. Local IndexedDB records preserved.');
+    const result = await response.json();
+    if (result.status !== 'SUCCESS_ANCHORED') {
+      return { syncedCount: 0, pendingCount: incidents.length, status: 'FAILED' };
+    }
+
+    const ackSet = new Set(Array.isArray(result.acknowledgedEventIds) ? result.acknowledgedEventIds : []);
+    const txInc = db.transaction(STORES.INCIDENTS, 'readwrite');
+    for (const inc of incidents) {
+      const idKey = inc.eventId || inc.uuid;
+      if (ackSet.size === 0 || ackSet.has(idKey)) {
+        await txInc.store.delete(inc.id);
+      }
+    }
+    await txInc.done;
+
+    const txChk = db.transaction(STORES.EVIDENCE_CHUNKS, 'readwrite');
+    for (const id of chunkIds) {
+      await txChk.store.delete(id);
+    }
+    await txChk.done;
+
+    const remaining = await db.getAll(STORES.INCIDENTS);
+    return {
+      syncedCount: result.syncedCount || 0,
+      pendingCount: remaining.length,
+      status: 'SYNCED'
+    };
+  } catch {
+    return { syncedCount: 0, pendingCount: incidents.length, status: 'FAILED' };
   }
 }

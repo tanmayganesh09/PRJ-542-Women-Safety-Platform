@@ -1,1004 +1,652 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { 
-  ShieldAlert, 
-  Activity, 
-  MapPin, 
-  Info, 
-  PhoneCall, 
-  AlertTriangle, 
-  Radio, 
-  Eye, 
-  RefreshCw, 
-  Bluetooth, 
-  Video, 
-  Wifi, 
+import { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  ShieldAlert,
+  Activity,
+  MapPin,
+  PhoneCall,
+  AlertTriangle,
+  Eye,
+  RefreshCw,
+  Wifi,
   WifiOff,
-  Lock,
-  Unlock,
-  Volume2,
-  VolumeX,
-  Play
+  Trash2,
+  Plus,
+  CheckCircle2,
+  XCircle,
+  Settings,
+  History,
+  Users
 } from 'lucide-react';
 import { io } from 'socket.io-client';
-
-// Offline, Cryptographic, and Sensor Modules
-import { 
-  initDB, 
-  saveIncidentOffline, 
-  saveEvidenceChunk, 
-  lockThreatEvidenceWindow, 
+import {
+  initDB,
+  saveIncidentOffline,
+  getPendingIncidents,
   syncStoredIncidents,
-  saveVaultAuth,
-  getVaultAuth
+  clearAllLocalData
 } from './offlineStore';
-import { 
-  generateSalt, 
-  deriveKeyFromPin, 
-  generateMasterDataKey, 
-  wrapKey, 
-  unwrapKey, 
-  encryptVideoChunk 
-} from './vaultCrypto';
-import { 
-  processDownsampledFrame, 
-  calculateGForce, 
-  evaluateSensorThreat 
+import {
+  processDownsampledFrame,
+  calculateGForce,
+  evaluateSensorThreat
 } from './wasmEngine';
-import { getSMSUri } from './smsFallback';
+import { triggerSMSFallback } from './smsFallback';
 
-// Socket.io configuration
-const defaultHost = typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : '192.168.0.106';
-const SOCKET_URL = `http://${defaultHost}:5005`;
-const socket = io(SOCKET_URL, {
-  transports: ['websocket', 'polling'],
-  reconnectionAttempts: 5,
-  timeout: 5000
-});
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL ||
+  (typeof window !== 'undefined'
+    ? `${window.location.protocol}//${window.location.hostname}:5005`
+    : 'http://localhost:5005');
+
+const CONTACTS_STORAGE_KEY = 'prj542_trusted_contacts_v1';
+
+function loadContacts() {
+  try {
+    const raw = localStorage.getItem(CONTACTS_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
 
 export default function App() {
-  // Navigation & System States
   const [activeTab, setActiveTab] = useState('monitor');
-  const [systemState, setSystemState] = useState('DISARMED'); // DISARMED, ARMING, MONITORING, WARNING, THREAT
-  const [statusText, setStatusText] = useState('System Disarmed');
-  const [isOnline, setIsOnline] = useState(navigator.onLine);
-  const [isMobileDevice, setIsMobileDevice] = useState(false);
-  const [activeFacingMode, setActiveFacingMode] = useState('environment');
-  const [bleDevice, setBleDevice] = useState(null);
-  const [location, setLocation] = useState({ lat: '13.0244', lng: '77.6051', isRealGPS: false });
+  const [monitorState, setMonitorState] = useState('DISARMED'); // DISARMED | ARMING | MONITORING | WARNING
+  const [warningReason, setWarningReason] = useState('');
+  const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
+  const [socketConnected, setSocketConnected] = useState(false);
+  const [backendHealth, setBackendHealth] = useState({ status: 'unknown', dbMode: 'unknown' });
+
+  // Sensors & Permissions
+  const [cameraStatus, setCameraStatus] = useState('IDLE'); // IDLE | ACTIVE | DENIED | UNAVAILABLE | PAUSED_HIDDEN
+  const motionSupported = typeof window !== 'undefined' && 'DeviceMotionEvent' in window;
+  const [velocity, setVelocity] = useState(0);
+  const [gForce, setGForce] = useState(1.0);
+
+  // Location (never fabricated)
+  const [location, setLocation] = useState({
+    latitude: null,
+    longitude: null,
+    accuracy: null,
+    timestamp: null,
+    status: 'UNAVAILABLE' // LIVE | LAST_KNOWN | UNAVAILABLE
+  });
+  const [locationError, setLocationError] = useState('');
+
+  // Incidents & Offline Queue
   const [incidents, setIncidents] = useState([]);
+  const [pendingIncidents, setPendingIncidents] = useState([]);
+  const [syncMessage, setSyncMessage] = useState('');
+  const [statusBanner, setStatusBanner] = useState('');
 
-  // Telemetry Metrics
-  const [motionVelocity, setMotionVelocity] = useState(0);
-  const [currentGForce, setCurrentGForce] = useState(1.0);
-  const [isRecording, setIsRecording] = useState(false);
+  // Trusted Contacts
+  const [contacts, setContacts] = useState(loadContacts);
+  const [contactName, setContactName] = useState('');
+  const [contactPhone, setContactPhone] = useState('');
+  const [contactError, setContactError] = useState('');
 
-  // Modals & User Interaction States
-  const [showArmModal, setShowArmModal] = useState(false);
-  const [showDisarmModal, setShowDisarmModal] = useState(false);
-  const [pinInput, setPinInput] = useState('');
-  const [pinError, setPinError] = useState('');
-  const [showReengageBanner, setShowReengageBanner] = useState(false);
-  const [isCovertMode, setIsCovertMode] = useState(false);
-
-  // Hardware & DOM References
   const videoRef = useRef(null);
-  const mediaRecorderRef = useRef(null);
-  const wakeLockRef = useRef(null);
-  const audioContextRef = useRef(null);
-  const sirenOscillatorRef = useRef(null);
-  const vaultKeyRef = useRef(null);
-  const offscreenCanvasRef = useRef(null);
-  const prevLuminanceRef = useRef(null);
-  const consecutiveSurgesRef = useRef(0);
-  const isChunk0CapturedRef = useRef(false);
+  const streamRef = useRef(null);
+  const prevFrameRef = useRef(null);
+  const lastWarningAtRef = useRef(0);
+  const gForceRef = useRef(1.0);
 
-  // Initialize IndexedDB on startup
-  useEffect(() => {
-    initDB().catch(err => console.warn('[INDEXEDDB INIT]', err));
-    setIsMobileDevice(/iPhone|iPad|iPod|Android/i.test(navigator.userAgent));
-  }, []);
-
-  // GPS Geolocation Watcher
-  useEffect(() => {
-    if (navigator.geolocation) {
-      const watchId = navigator.geolocation.watchPosition(
-        (pos) => {
-          setLocation({
-            lat: pos.coords.latitude.toFixed(4),
-            lng: pos.coords.longitude.toFixed(4),
-            isRealGPS: true
-          });
-        },
-        () => console.log('Using baseline location (13.0244, 77.6051)'),
-        { enableHighAccuracy: true, timeout: 5000, maximumAge: 10000 }
-      );
-      return () => navigator.geolocation.clearWatch(watchId);
+  const refreshPending = useCallback(async () => {
+    try {
+      const list = await getPendingIncidents();
+      setPendingIncidents(list);
+    } catch {
+      // IndexedDB unavailable
     }
   }, []);
 
-  // Online / Offline & Auto-Sync Watcher
+  const fetchHealthAndIncidents = useCallback(async () => {
+    try {
+      const [hRes, iRes] = await Promise.all([
+        fetch(`${API_BASE_URL}/health`),
+        fetch(`${API_BASE_URL}/api/v1/incidents`)
+      ]);
+      if (hRes.ok) {
+        setBackendHealth(await hRes.json());
+      }
+      if (iRes.ok) {
+        const data = await iRes.json();
+        if (Array.isArray(data.incidents)) {
+          setIncidents(data.incidents);
+        }
+      }
+    } catch {
+      setBackendHealth({ status: 'unreachable', dbMode: 'unknown' });
+    }
+  }, []);
+
+  const handleSyncOffline = useCallback(async () => {
+    const res = await syncStoredIncidents(API_BASE_URL);
+    await refreshPending();
+    if (res.status === 'SYNCED') {
+      setSyncMessage(`Synced ${res.syncedCount} queued incident(s).`);
+      fetchHealthAndIncidents();
+    } else if (res.status === 'FAILED') {
+      setSyncMessage('Sync failed — queued incidents preserved in IndexedDB.');
+    }
+  }, [refreshPending, fetchHealthAndIncidents]);
+
+  // Initialize DB, Health, Socket.IO, and Online/Offline listeners
   useEffect(() => {
-    const handleOnline = () => {
+    initDB().then(refreshPending).catch(() => {});
+    Promise.resolve().then(() => fetchHealthAndIncidents());
+
+    const socket = io(API_BASE_URL, {
+      transports: ['websocket', 'polling'],
+      reconnectionAttempts: 5,
+      timeout: 5000
+    });
+
+    socket.on('connect', () => setSocketConnected(true));
+    socket.on('disconnect', () => setSocketConnected(false));
+    socket.on('AUTOMATIC_THREAT_ALERT', (alert) => {
+      setIncidents((prev) => {
+        if (prev.some((i) => i.eventId && i.eventId === alert.eventId)) {
+          return prev;
+        }
+        return [alert, ...prev];
+      });
+    });
+
+    const onOnline = () => {
       setIsOnline(true);
-      console.log('[NETWORK] Connection restored. Flushing offline evidence vault...');
-      syncStoredIncidents();
+      handleSyncOffline();
     };
+    const onOffline = () => setIsOnline(false);
 
-    const handleOffline = () => {
-      setIsOnline(false);
-      console.log('[NETWORK] Switched to 100% Zero-Internet Offline Mode.');
-    };
-
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-
-    if (navigator.onLine) {
-      syncStoredIncidents();
-    }
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
 
     return () => {
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
+      socket.disconnect();
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
     };
+  }, [fetchHealthAndIncidents, handleSyncOffline, refreshPending]);
+
+  // Geolocation watcher (only when user requests or arms)
+  const requestLocation = useCallback(() => {
+    if (!('geolocation' in navigator)) {
+      setLocationError('Geolocation API is not supported by this browser.');
+      return;
+    }
+    setLocationError('');
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setLocation({
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+          accuracy: Math.round(pos.coords.accuracy),
+          timestamp: pos.timestamp,
+          status: 'LIVE'
+        });
+      },
+      (err) => {
+        setLocationError(`Location unavailable (${err.message}). SOS will still work without coordinates.`);
+        setLocation((prev) =>
+          prev.latitude !== null ? { ...prev, status: 'LAST_KNOWN' } : { ...prev, status: 'UNAVAILABLE' }
+        );
+      },
+      { enableHighAccuracy: true, timeout: 8000, maximumAge: 30000 }
+    );
   }, []);
 
-  // Inbound Socket Alerts
-  useEffect(() => {
-    socket.on('AUTOMATIC_THREAT_ALERT', (data) => {
-      handleEmergencyEscalation(data);
-    });
-    return () => socket.off('AUTOMATIC_THREAT_ALERT');
-  }, []);
-
-  // Pre-warm Web Audio Context for immediate tactical siren response
-  const initAudioContext = () => {
-    if (!audioContextRef.current) {
-      const AudioContext = window.AudioContext || window.webkitAudioContext;
-      if (AudioContext) {
-        audioContextRef.current = new AudioContext();
-        // Play an imperceptible silent buffer to unlock audio hardware on iOS
-        const buffer = audioContextRef.current.createBuffer(1, 1, 22050);
-        const source = audioContextRef.current.createBufferSource();
-        source.buffer = buffer;
-        source.connect(audioContextRef.current.destination);
-        source.start(0);
-      }
+  // Camera & Motion lifecycle cleanup
+  const stopMonitoring = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
     }
-  };
-
-  // Tactical Siren Controller
-  const startTacticalSiren = () => {
-    if (isCovertMode) return;
-    try {
-      initAudioContext();
-      if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
-        audioContextRef.current.resume();
-      }
-      if (audioContextRef.current && !sirenOscillatorRef.current) {
-        const osc = audioContextRef.current.createOscillator();
-        const gain = audioContextRef.current.createGain();
-        osc.type = 'sawtooth';
-        osc.frequency.setValueAtTime(880, audioContextRef.current.currentTime);
-        
-        // Siren warble modulation
-        let high = true;
-        const interval = setInterval(() => {
-          if (!sirenOscillatorRef.current) {
-            clearInterval(interval);
-            return;
-          }
-          if (audioContextRef.current) {
-            osc.frequency.setValueAtTime(high ? 660 : 880, audioContextRef.current.currentTime);
-            high = !high;
-          }
-        }, 200);
-
-        gain.gain.setValueAtTime(0.8, audioContextRef.current.currentTime);
-        osc.connect(gain);
-        gain.connect(audioContextRef.current.destination);
-        osc.start();
-        sirenOscillatorRef.current = osc;
-      }
-    } catch (e) {
-      console.warn('[SIREN ERROR]', e);
-    }
-  };
-
-  const stopTacticalSiren = () => {
-    if (sirenOscillatorRef.current) {
-      try {
-        sirenOscillatorRef.current.stop();
-        sirenOscillatorRef.current.disconnect();
-      } catch (e) {}
-      sirenOscillatorRef.current = null;
-    }
-  };
-
-  // Screen Wake Lock API Acquisition
-  const acquireWakeLock = async () => {
-    if ('wakeLock' in navigator) {
-      try {
-        wakeLockRef.current = await navigator.wakeLock.request('screen');
-        console.log('[WAKELOCK] Display lock active.');
-      } catch (err) {
-        console.warn('[WAKELOCK ERROR]', err.name, err.message);
-      }
-    }
-  };
-
-  const releaseWakeLock = async () => {
-    if (wakeLockRef.current) {
-      try {
-        await wakeLockRef.current.release();
-      } catch (e) {}
-      wakeLockRef.current = null;
-    }
-  };
-
-  // WebKit Track Lifecycle & Visibility Change Handler
-  useEffect(() => {
-    const handleVisibilityChange = async () => {
-      if (document.visibilityState === 'hidden') {
-        console.log('[WEBKIT LIFECYCLE] App backgrounded. Safely stopping video tracks to avoid WebKit crash.');
-        // Cleanly stop media tracks when hidden
-        if (videoRef.current && videoRef.current.srcObject) {
-          const stream = videoRef.current.srcObject;
-          stream.getTracks().forEach(track => {
-            track.stop();
-            stream.removeTrack(track);
-          });
-          videoRef.current.srcObject = null;
-        }
-        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-          try { mediaRecorderRef.current.stop(); } catch (e) {}
-          mediaRecorderRef.current = null;
-          setIsRecording(false);
-        }
-        releaseWakeLock();
-      } else if (document.visibilityState === 'visible') {
-        // When returning to foreground, show tap-to-reengage banner if monitoring was active
-        if (systemState === 'MONITORING' || systemState === 'WARNING' || systemState === 'THREAT') {
-          console.log('[WEBKIT LIFECYCLE] App foregrounded. Displaying re-arm overlay for explicit touch gesture.');
-          setShowReengageBanner(true);
-        }
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-  }, [systemState]);
-
-  // Accelerometer / DeviceMotion Listener
-  useEffect(() => {
-    if (systemState === 'DISARMED') return;
-
-    const handleDeviceMotion = (event) => {
-      const g = calculateGForce(event.accelerationIncludingGravity || event.acceleration);
-      setCurrentGForce(parseFloat(g.toFixed(2)));
-
-      if (systemState !== 'THREAT') {
-        const evaluation = evaluateSensorThreat(motionVelocity, g, consecutiveSurgesRef.current);
-        if (evaluation.level === 'THREAT') {
-          handleEmergencyEscalation({
-            threatType: evaluation.reason,
-            velocity: motionVelocity,
-            gForce: g
-          });
-        } else if (evaluation.level === 'WARNING' && systemState === 'MONITORING') {
-          setSystemState('WARNING');
-          setStatusText(`⚠️ CAUTION: ${evaluation.reason}`);
-          setTimeout(() => {
-            setSystemState(prev => prev === 'WARNING' ? 'MONITORING' : prev);
-            setStatusText('AI Guard Active & Monitoring');
-          }, 10000);
-        }
-      }
-    };
-
-    window.addEventListener('devicemotion', handleDeviceMotion);
-    return () => window.removeEventListener('devicemotion', handleDeviceMotion);
-  }, [systemState, motionVelocity]);
-
-  // 80x60 Offscreen Canvas Spatial Motion Loop @ 4 FPS (250ms cadence)
-  useEffect(() => {
-    if (systemState === 'DISARMED' || activeTab !== 'monitor') return;
-
-    const interval = setInterval(() => {
-      if (videoRef.current && videoRef.current.readyState >= 2) {
-        if (!offscreenCanvasRef.current) {
-          offscreenCanvasRef.current = document.createElement('canvas');
-          offscreenCanvasRef.current.width = 80;
-          offscreenCanvasRef.current.height = 60;
-        }
-        const canvas = offscreenCanvasRef.current;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (ctx) {
-          ctx.drawImage(videoRef.current, 0, 0, 80, 60);
-          const imgData = ctx.getImageData(0, 0, 80, 60);
-          const data = imgData.data;
-
-          // Convert RGBA to 80x60 Grayscale Luminance Array (4800 bytes)
-          const luminance = new Uint8Array(4800);
-          for (let i = 0, j = 0; i < data.length; i += 4, j++) {
-            luminance[j] = (data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114);
-          }
-
-          if (prevLuminanceRef.current) {
-            const { velocity, isMotionAnomaly } = processDownsampledFrame(prevLuminanceRef.current, luminance, 0.25);
-            setMotionVelocity(parseFloat(velocity.toFixed(1)));
-
-            if (isMotionAnomaly) {
-              consecutiveSurgesRef.current += 1;
-            } else {
-              consecutiveSurgesRef.current = Math.max(0, consecutiveSurgesRef.current - 1);
-            }
-
-            // Sensor Fusion evaluation
-            if (systemState !== 'THREAT') {
-              const evaluation = evaluateSensorThreat(velocity, currentGForce, consecutiveSurgesRef.current);
-              if (evaluation.level === 'THREAT') {
-                handleEmergencyEscalation({
-                  threatType: evaluation.reason,
-                  velocity: velocity,
-                  gForce: currentGForce
-                });
-              } else if (evaluation.level === 'WARNING' && systemState === 'MONITORING') {
-                setSystemState('WARNING');
-                setStatusText(`⚠️ CAUTION: ${evaluation.reason}`);
-                setTimeout(() => {
-                  setSystemState(prev => prev === 'WARNING' ? 'MONITORING' : prev);
-                  setStatusText('AI Guard Active & Monitoring');
-                }, 10000);
-              }
-            }
-          }
-          prevLuminanceRef.current = luminance;
-        }
-      }
-    }, 250);
-
-    return () => clearInterval(interval);
-  }, [systemState, activeTab, currentGForce]);
-
-  // Start Camera Stream with WebKit Invariants
-  const startCameraStream = async () => {
-    // 1. Explicitly terminate any prior tracks
-    if (videoRef.current && videoRef.current.srcObject) {
-      const oldStream = videoRef.current.srcObject;
-      oldStream.getTracks().forEach(track => {
-        track.stop();
-        oldStream.removeTrack(track);
-      });
+    if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    prevFrameRef.current = null;
+    setCameraStatus('IDLE');
+    setMonitorState('DISARMED');
+    setWarningReason('');
+  }, []);
 
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      try { mediaRecorderRef.current.stop(); } catch (e) {}
-      mediaRecorderRef.current = null;
-      setIsRecording(false);
+  const startMonitoring = async () => {
+    setMonitorState('ARMING');
+    requestLocation();
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraStatus('UNAVAILABLE');
+      setMonitorState('DISARMED');
+      setStatusBanner('Camera API unavailable (requires HTTPS or localhost).');
+      return;
     }
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { 
-          facingMode: activeFacingMode, 
-          width: { ideal: 640 }, 
-          height: { ideal: 480 } 
-        },
+        video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } },
         audio: false
       });
-
+      streamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
       }
-
-      // Start continuous chunked recording
-      startEvidenceRecording(stream);
-      await acquireWakeLock();
-      setShowReengageBanner(false);
+      setCameraStatus('ACTIVE');
+      setMonitorState('MONITORING');
+      setStatusBanner('Monitoring active (Experimental Motion Analysis).');
     } catch (err) {
-      console.warn('[CAMERA ERROR]', err.message);
+      setCameraStatus(err.name === 'NotAllowedError' ? 'DENIED' : 'UNAVAILABLE');
+      setMonitorState('DISARMED');
+      setStatusBanner(`Camera access ${err.name === 'NotAllowedError' ? 'denied' : 'unavailable'}. Manual SOS remains available.`);
     }
   };
 
-  // Continuous 5-Second Video Chunking & AES-GCM Encryption
-  const startEvidenceRecording = (stream) => {
-    if (!stream || mediaRecorderRef.current) return;
+  // Page visibility handling (honest browser backgrounding)
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden && monitorState === 'MONITORING') {
+        setCameraStatus('PAUSED_HIDDEN');
+      } else if (!document.hidden && monitorState === 'MONITORING' && streamRef.current) {
+        setCameraStatus('ACTIVE');
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [monitorState]);
 
-    try {
-      let mimeType = 'video/webm';
-      if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported) {
-        if (MediaRecorder.isTypeSupported('video/mp4')) {
-          mimeType = 'video/mp4';
-        } else if (MediaRecorder.isTypeSupported('video/webm')) {
-          mimeType = 'video/webm';
-        }
+  // Cleanup on unmount
+  useEffect(() => () => stopMonitoring(), [stopMonitoring]);
+
+  // DeviceMotion listener
+  useEffect(() => {
+    if (monitorState !== 'MONITORING' && monitorState !== 'WARNING') return undefined;
+    if (!motionSupported) {
+      return undefined;
+    }
+    const onMotion = (e) => {
+      const g = calculateGForce(e.accelerationIncludingGravity || e.acceleration);
+      gForceRef.current = g;
+      setGForce(Number(g.toFixed(2)));
+    };
+    window.addEventListener('devicemotion', onMotion);
+    return () => window.removeEventListener('devicemotion', onMotion);
+  }, [monitorState]);
+
+  // Experimental 80x60 luminance differencing loop @ 4 FPS
+  useEffect(() => {
+    if (monitorState !== 'MONITORING') return undefined;
+    const canvas = document.createElement('canvas');
+    canvas.width = 80;
+    canvas.height = 60;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+    const interval = setInterval(() => {
+      const video = videoRef.current;
+      if (!video || video.readyState < 2 || document.hidden) return;
+
+      ctx.drawImage(video, 0, 0, 80, 60);
+      const imgData = ctx.getImageData(0, 0, 80, 60).data;
+      const lum = new Uint8Array(4800);
+      for (let i = 0; i < 4800; i++) {
+        const idx = i * 4;
+        lum[i] = Math.round(0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2]);
       }
 
-      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
-      isChunk0CapturedRef.current = false;
-
-      recorder.ondataavailable = async (e) => {
-        if (e.data && e.data.size > 0 && vaultKeyRef.current) {
-          try {
-            // First chunk contains ISO-BMFF / WebM initialization metadata
-            const isInit = !isChunk0CapturedRef.current;
-            if (isInit) isChunk0CapturedRef.current = true;
-
-            const encrypted = await encryptVideoChunk(e.data, vaultKeyRef.current);
-            await saveEvidenceChunk({
-              timestamp: Date.now(),
-              iv: encrypted.iv,
-              ciphertext: encrypted.ciphertext, // Raw ArrayBuffer
-              mimeType: encrypted.mimeType,
-              size: encrypted.size,
-              isInitSegment: isInit,
-              locked: systemState === 'THREAT'
-            });
-
-            console.log(`[VAULT] Encrypted 5s chunk (${encrypted.size}b) stored. Init: ${isInit}`);
-          } catch (err) {
-            console.warn('[VAULT ENCRYPT ERROR]', err);
-          }
+      if (prevFrameRef.current) {
+        const { velocity: vel } = processDownsampledFrame(prevFrameRef.current, lum, 0.25);
+        setVelocity(Number(vel.toFixed(1)));
+        const evalRes = evaluateSensorThreat(vel, gForceRef.current, vel > 45 ? 1 : 0);
+        const now = Date.now();
+        if ((evalRes.level === 'WARNING' || evalRes.level === 'THREAT') && now - lastWarningAtRef.current > 8000) {
+          lastWarningAtRef.current = now;
+          setWarningReason(evalRes.reason);
+          setMonitorState('WARNING');
         }
-      };
+      }
+      prevFrameRef.current = lum;
+    }, 250);
 
-      recorder.start(5000); // 5-second chunking
-      mediaRecorderRef.current = recorder;
-      setIsRecording(true);
-    } catch (err) {
-      console.warn('[RECORDER INIT ERROR]', err);
-    }
-  };
+    return () => clearInterval(interval);
+  }, [monitorState]);
 
-  // Emergency Escalation Handler
-  const handleEmergencyEscalation = async (alertData) => {
-    setSystemState('THREAT');
-    setStatusText(`🚨 THREAT DETECTED: ${alertData.threatType || 'Kinetic Hazard'}`);
-    startTacticalSiren();
-
-    const timestamp = Date.now();
-    await lockThreatEvidenceWindow(timestamp);
-
-    const newEntry = {
-      id: alertData.alertId || timestamp,
-      time: new Date(timestamp).toLocaleTimeString(),
-      type: alertData.threatType || 'Autonomous Threat Escalation',
-      coords: `${location.lat}, ${location.lng}`,
-      status: navigator.onLine ? 'CHAIN_ANCHORED' : 'OFFLINE_QUEUED'
+  // Canonical SOS / Incident Dispatch
+  const dispatchIncident = async ({ threatType, source, details }) => {
+    const eventId = crypto.randomUUID ? crypto.randomUUID() : `evt-${Date.now()}-${Math.random()}`;
+    const payload = {
+      eventId,
+      userId: 'PRJ542_WEB_USER',
+      source,
+      threatType,
+      severity: 'CRITICAL',
+      details,
+      latitude: location.latitude,
+      longitude: location.longitude,
+      accuracy: location.accuracy,
+      locationStatus: location.status,
+      timestamp: new Date().toISOString()
     };
 
-    setIncidents(prev => [newEntry, ...prev]);
+    if (!isOnline) {
+      await saveIncidentOffline(payload);
+      await refreshPending();
+      setStatusBanner('Offline: Incident queued in IndexedDB for automatic sync.');
+      return;
+    }
 
-    // Local storage persistence
-    await saveIncidentOffline({
-      eventType: alertData.threatType || 'EMERGENCY_THREAT',
-      velocity: alertData.velocity || motionVelocity,
-      gForce: alertData.gForce || currentGForce,
-      coords: { latitude: location.lat, longitude: location.lng },
-      timestamp: timestamp
-    });
-
-    // If online, dispatch to backend
-    if (navigator.onLine) {
-      socket.emit('THREAT_DISPATCH', {
-        threatType: alertData.threatType,
-        latitude: location.lat,
-        longitude: location.lng,
-        velocity: alertData.velocity || motionVelocity,
-        timestamp: timestamp
-      });
-      fetch(`http://${defaultHost}:5005/api/v1/trigger-alert`, {
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/v1/trigger-alert`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          threatType: alertData.threatType,
-          latitude: location.lat,
-          longitude: location.lng,
-          velocity: alertData.velocity || motionVelocity
-        })
-      }).catch(e => console.warn('[ALERT DISPATCH FAILED]', e));
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setStatusBanner(`Incident recorded (${threatType}).`);
+      fetchHealthAndIncidents();
+    } catch {
+      await saveIncidentOffline(payload);
+      await refreshPending();
+      setStatusBanner('Backend unreachable: Incident queued in IndexedDB.');
     }
   };
 
-  // Staged SMS Dispatch Trigger with Pre-Flush Track Suspension
-  const handleSMSBannerClick = (e) => {
-    e.preventDefault();
-    console.log('[SMS STAGING] Flushing active chunk and suspending camera tracks before OS context switch.');
-
-    // Commit current recording chunk to IndexedDB
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      try { mediaRecorderRef.current.requestData(); } catch (err) {}
-    }
-
-    const emergencyContacts = ['+919876543210'];
-    const smsUri = getSMSUri(emergencyContacts, motionVelocity, location);
-    window.location.href = smsUri;
-  };
-
-  // Arming Flow: Prompt for PIN, Derive Key, Request Permissions, Start Camera
-  const handleArmSubmit = async (e) => {
-    e.preventDefault();
-    if (!pinInput || pinInput.length !== 4) {
-      setPinError('Please enter a 4-digit numeric Vault PIN.');
-      return;
-    }
-
-    try {
-      // 1. Request iOS 13+ DeviceMotionEvent permission inside this user gesture handler
-      if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
-        try {
-          const perm = await DeviceMotionEvent.requestPermission();
-          console.log('[DEVICE MOTION PERMISSION]', perm);
-        } catch (e) {
-          console.warn('[DEVICE MOTION PERMISSION DENIED]', e);
-        }
-      }
-
-      // 2. Pre-warm AudioContext for tactical sirens
-      initAudioContext();
-
-      // 3. Key Wrapping and Derivation
-      let auth = await getVaultAuth();
-      let salt;
-      let masterKey;
-
-      if (!auth) {
-        // First-time setup: generate new random 16-byte salt and master key
-        salt = generateSalt();
-        const kek = await deriveKeyFromPin(pinInput, salt);
-        masterKey = await generateMasterDataKey();
-        const wrapped = await wrapKey(masterKey, kek);
-        await saveVaultAuth({ wrappedKey: wrapped.wrappedKey, iv: wrapped.iv, salt: salt });
-      } else {
-        // Unwrapping existing key
-        salt = auth.salt;
-        const kek = await deriveKeyFromPin(pinInput, salt);
-        masterKey = await unwrapKey(auth.wrappedKey, auth.iv, kek);
-      }
-
-      vaultKeyRef.current = masterKey;
-      setSystemState('MONITORING');
-      setStatusText('AI Guard Active & Monitoring');
-      setShowArmModal(false);
-      setPinInput('');
-      setPinError('');
-
-      // 4. Start camera stream
-      await startCameraStream();
-    } catch (err) {
-      console.error('[ARMING ERROR]', err);
-      setPinError('Failed to unlock vault with this PIN. Check PIN and try again.');
-    }
-  };
-
-  // Disarming Flow: Silence Siren, Release WakeLock, Stop Media, Reset State
-  const handleDisarmSubmit = async (e) => {
-    e.preventDefault();
-    if (!pinInput || pinInput.length !== 4) {
-      setPinError('Enter your 4-digit PIN to disarm.');
-      return;
-    }
-
-    try {
-      const auth = await getVaultAuth();
-      if (auth) {
-        const kek = await deriveKeyFromPin(pinInput, auth.salt);
-        // Verify key unwrapping works
-        await unwrapKey(auth.wrappedKey, auth.iv, kek);
-      }
-
-      // Disarm successfully
-      stopTacticalSiren();
-      releaseWakeLock();
-
-      if (videoRef.current && videoRef.current.srcObject) {
-        const stream = videoRef.current.srcObject;
-        stream.getTracks().forEach(t => t.stop());
-        videoRef.current.srcObject = null;
-      }
-
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-        try { mediaRecorderRef.current.stop(); } catch (e) {}
-        mediaRecorderRef.current = null;
-        setIsRecording(false);
-      }
-
-      vaultKeyRef.current = null;
-      setSystemState('DISARMED');
-      setStatusText('System Disarmed');
-      setShowDisarmModal(false);
-      setPinInput('');
-      setPinError('');
-    } catch (err) {
-      setPinError('Incorrect PIN. Disarm rejected.');
-    }
-  };
-
-  // Single-Tap Sensor Switcher
-  const toggleCameraFacing = async () => {
-    const nextMode = activeFacingMode === 'user' ? 'environment' : 'user';
-    setActiveFacingMode(nextMode);
-    if (systemState !== 'DISARMED') {
-      setTimeout(() => startCameraStream(), 100);
-    }
-  };
-
-  // Manual Panic Override Button
-  const handleManualPanic = () => {
-    if (systemState === 'DISARMED') {
-      alert('Please ARM the system with your Vault PIN before triggering distress.');
-      return;
-    }
-    handleEmergencyEscalation({
-      threatType: 'Manual Panic Override',
-      velocity: 75.0,
-      gForce: currentGForce
+  const handleManualSOS = () => {
+    dispatchIncident({
+      threatType: 'MANUAL_SOS',
+      source: 'USER_SOS_BUTTON',
+      details: 'Manual SOS triggered by user.'
     });
+  };
+
+  const handleDemoWarning = () => {
+    setWarningReason('DEMO EVENT: Simulated Motion Anomaly');
+    setMonitorState('WARNING');
+  };
+
+  const handleConfirmWarning = () => {
+    dispatchIncident({
+      threatType: 'CONFIRMED_MOTION_WARNING',
+      source: 'EXPERIMENTAL_MOTION_ANALYSIS',
+      details: warningReason || 'User confirmed motion warning.'
+    });
+    setMonitorState('MONITORING');
+    setWarningReason('');
+  };
+
+  const handleCancelWarning = () => {
+    setMonitorState(cameraStatus === 'ACTIVE' ? 'MONITORING' : 'DISARMED');
+    setWarningReason('');
+    setStatusBanner('Warning cancelled (marked false alarm).');
+  };
+
+  const handleSMSHandoff = () => {
+    const res = triggerSMSFallback(contacts, velocity, location, 'PRJ 542 SOS');
+    if (res.opened) {
+      setStatusBanner('Messaging app opened — please confirm sending in your SMS app.');
+    } else {
+      setStatusBanner(res.reason);
+    }
+  };
+
+  const handleAddContact = (e) => {
+    e.preventDefault();
+    const cleaned = contactPhone.replace(/[^\d+]/g, '');
+    if (!contactName.trim() || cleaned.length < 7) {
+      setContactError('Enter a valid name and phone number (at least 7 digits).');
+      return;
+    }
+    const updated = [...contacts, { id: Date.now().toString(), name: contactName.trim(), phone: cleaned }];
+    setContacts(updated);
+    localStorage.setItem(CONTACTS_STORAGE_KEY, JSON.stringify(updated));
+    setContactName('');
+    setContactPhone('');
+    setContactError('');
+  };
+
+  const handleDeleteContact = (id) => {
+    const updated = contacts.filter((c) => c.id !== id);
+    setContacts(updated);
+    localStorage.setItem(CONTACTS_STORAGE_KEY, JSON.stringify(updated));
+  };
+
+  const handleClearData = async () => {
+    await clearAllLocalData();
+    localStorage.removeItem(CONTACTS_STORAGE_KEY);
+    setContacts([]);
+    await refreshPending();
+    setStatusBanner('Local IndexedDB queue and saved contacts cleared.');
   };
 
   return (
-    <div style={styles.appContainer}>
-      {/* Header */}
-      <header style={styles.header}>
-        <div style={styles.brandGroup}>
-          <ShieldAlert size={26} color="#EF4444" />
-          <div>
-            <h1 style={styles.title}>PRJ 542 PLATFORM</h1>
-            <p style={styles.subtitle}>UN SDG 5 | 100% Offline Mobile Guard</p>
-          </div>
+    <div style={{ maxWidth: 960, margin: '0 auto', padding: '16px', fontFamily: 'system-ui, sans-serif', color: '#e2e8f0', backgroundColor: '#0f172a', minHeight: '100vh' }}>
+      <header style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12, borderBottom: '1px solid #334155', paddingBottom: 12, marginBottom: 16 }}>
+        <div>
+          <h1 style={{ margin: 0, fontSize: '1.25rem', display: 'flex', alignItems: 'center', gap: 8 }}>
+            <ShieldAlert size={22} color="#f43f5e" /> PRJ 542 — Safety Monitoring (Academic PoC)
+          </h1>
+          <small style={{ color: '#94a3b8' }}>
+            DB: {backendHealth.dbMode} | Socket: {socketConnected ? 'Connected' : 'Disconnected'}
+          </small>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-          <div style={isOnline ? styles.onlineBadge : styles.offlineBadge}>
-            {isOnline ? <Wifi size={12} /> : <WifiOff size={12} />}
-            <span>{isOnline ? 'ONLINE' : 'OFFLINE'}</span>
-          </div>
-          <div style={{ ...styles.liveBadge, backgroundColor: systemState === 'DISARMED' ? '#334155' : '#064E3B' }}>
-            <span style={{ ...styles.pulseDot, backgroundColor: systemState === 'DISARMED' ? '#94A3B8' : '#34D399' }}></span>
-            <span>{systemState}</span>
-          </div>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', borderRadius: 999, fontSize: '0.8rem', backgroundColor: isOnline ? '#064e3b' : '#7f1d1d' }}>
+            {isOnline ? <Wifi size={14} /> : <WifiOff size={14} />}
+            {isOnline ? 'Online' : 'Offline'}
+          </span>
+          <button
+            onClick={handleManualSOS}
+            aria-label="Trigger Manual SOS"
+            style={{ backgroundColor: '#e11d48', color: '#fff', border: 'none', borderRadius: 8, padding: '10px 16px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}
+          >
+            <AlertTriangle size={18} /> MANUAL SOS
+          </button>
         </div>
       </header>
 
-      {/* Main Content Area */}
-      <main style={styles.contentArea}>
-        {activeTab === 'monitor' && (
-          <div style={styles.tabContent}>
-            {/* Staged SMS SOS Action Banner */}
-            {systemState === 'THREAT' && (
-              <a 
-                href="#sms" 
-                onClick={handleSMSBannerClick}
-                style={styles.threatSmsBanner}
-              >
-                <AlertTriangle size={24} color="#FFF" />
-                <div style={{ textAlign: 'left' }}>
-                  <div style={{ fontWeight: 'bold', fontSize: '0.9rem' }}>🚨 THREAT ESCALATION ACTIVE</div>
-                  <div style={{ fontSize: '0.75rem', opacity: 0.9 }}>TAP TO DISPATCH NATIVE SMS SOS (GPS Attached)</div>
-                </div>
-              </a>
-            )}
+      {statusBanner && (
+        <div role="status" style={{ backgroundColor: '#1e293b', border: '1px solid #475569', borderRadius: 8, padding: '10px 14px', marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span>{statusBanner}</span>
+          <button onClick={() => setStatusBanner('')} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}>Dismiss</button>
+        </div>
+      )}
 
-            {/* Tap-to-Resume Banner (iOS WebKit Lifecycle Recovery) */}
-            {showReengageBanner && (
-              <button 
-                onClick={() => startCameraStream()} 
-                style={styles.reengageBanner}
-              >
-                <Play size={18} />
-                <span>MONITORING PAUSED — TAP TO RE-ENGAGE AI GUARD</span>
-              </button>
-            )}
+      {monitorState === 'WARNING' && (
+        <div role="alert" style={{ backgroundColor: '#7f1d1d', border: '2px solid #f43f5e', borderRadius: 8, padding: 16, marginBottom: 16 }}>
+          <h2 style={{ margin: '0 0 8px 0', fontSize: '1.1rem' }}>Warning: {warningReason}</h2>
+          <p style={{ margin: '0 0 12px 0', fontSize: '0.9rem' }}>Confirm to dispatch an incident alert, or cancel if this is a false alarm.</p>
+          <div style={{ display: 'flex', gap: 10 }}>
+            <button onClick={handleConfirmWarning} style={{ backgroundColor: '#e11d48', color: '#fff', border: 'none', borderRadius: 6, padding: '8px 14px', fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <CheckCircle2 size={16} /> Confirm SOS
+            </button>
+            <button onClick={handleCancelWarning} style={{ backgroundColor: '#334155', color: '#fff', border: 'none', borderRadius: 6, padding: '8px 14px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <XCircle size={16} /> Cancel (False Alarm)
+            </button>
+          </div>
+        </div>
+      )}
 
-            {/* Guard Status Banner */}
-            <div style={{
-              ...styles.statusCard, 
-              borderColor: systemState === 'THREAT' ? '#EF4444' : (systemState === 'WARNING' ? '#F59E0B' : '#334155')
-            }}>
-              <Radio size={22} color={systemState === 'THREAT' ? '#EF4444' : (systemState === 'WARNING' ? '#F59E0B' : '#10B981')} />
-              <div style={{ flex: 1 }}>
-                <span style={{ fontSize: '0.75rem', color: '#9CA3AF' }}>Defense Guard State</span>
-                <div style={{ 
-                  fontWeight: 'bold', 
-                  fontSize: '0.95rem',
-                  color: systemState === 'THREAT' ? '#EF4444' : (systemState === 'WARNING' ? '#F59E0B' : '#10B981')
-                }}>
-                  {statusText}
-                </div>
-              </div>
-              <div style={{ textAlign: 'right' }}>
-                <span style={{ fontSize: '0.65rem', color: '#9CA3AF' }}>80x60 / Accel</span>
-                <div style={{ fontSize: '0.8rem', fontWeight: 'bold', color: '#38BDF8' }}>
-                  {motionVelocity} px/s | {currentGForce}g
-                </div>
-              </div>
-            </div>
+      <nav aria-label="Main navigation" style={{ display: 'flex', gap: 8, marginBottom: 16, flexWrap: 'wrap' }}>
+        {[
+          { id: 'monitor', label: 'Monitor', icon: Eye },
+          { id: 'contacts', label: `Contacts (${contacts.length})`, icon: Users },
+          { id: 'incidents', label: `Incidents (${incidents.length + pendingIncidents.length})`, icon: History },
+          { id: 'settings', label: 'Settings', icon: Settings }
+        ].map((tab) => {
+          const Icon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              onClick={() => setActiveTab(tab.id)}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '8px 14px',
+                borderRadius: 6,
+                border: '1px solid #334155',
+                backgroundColor: active ? '#2563eb' : '#1e293b',
+                color: '#fff',
+                cursor: 'pointer'
+              }}
+            >
+              <Icon size={16} /> {tab.label}
+            </button>
+          );
+        })}
+      </nav>
 
-            {/* Arm / Disarm Controls */}
-            <div style={{ display: 'flex', gap: '10px' }}>
-              {systemState === 'DISARMED' ? (
-                <button 
-                  onClick={() => { setShowArmModal(true); setPinError(''); setPinInput(''); }} 
-                  style={{ ...styles.actionBtn, backgroundColor: '#10B981' }}
-                >
-                  <Lock size={16} />
-                  <span>ARM AI GUARD</span>
+      {activeTab === 'monitor' && (
+        <main style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 16 }}>
+          <section style={{ backgroundColor: '#1e293b', padding: 16, borderRadius: 8, border: '1px solid #334155' }}>
+            <h2 style={{ marginTop: 0, fontSize: '1rem', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <Eye size={18} /> Experimental Motion Analysis
+            </h2>
+            <p style={{ fontSize: '0.85rem', color: '#94a3b8' }}>
+              State: <strong>{monitorState}</strong> | Camera: <strong>{cameraStatus}</strong>
+            </p>
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              style={{ width: '100%', borderRadius: 6, backgroundColor: '#020617', minHeight: 180, objectFit: 'cover' }}
+            />
+            <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
+              {monitorState === 'DISARMED' ? (
+                <button onClick={startMonitoring} style={{ backgroundColor: '#16a34a', color: '#fff', border: 'none', borderRadius: 6, padding: '8px 14px', cursor: 'pointer', fontWeight: 600 }}>
+                  Arm Monitoring
                 </button>
               ) : (
-                <button 
-                  onClick={() => { setShowDisarmModal(true); setPinError(''); setPinInput(''); }} 
-                  style={{ ...styles.actionBtn, backgroundColor: '#EF4444' }}
-                >
-                  <Unlock size={16} />
-                  <span>DISARM / CANCEL ALARM</span>
+                <button onClick={stopMonitoring} style={{ backgroundColor: '#dc2626', color: '#fff', border: 'none', borderRadius: 6, padding: '8px 14px', cursor: 'pointer', fontWeight: 600 }}>
+                  Disarm
                 </button>
               )}
-
-              <button 
-                onClick={toggleCameraFacing} 
-                style={{ ...styles.actionBtn, backgroundColor: '#0284C7' }}
-              >
-                <RefreshCw size={16} />
-                <span>Switch Sensor</span>
+              <button onClick={handleDemoWarning} style={{ backgroundColor: '#d97706', color: '#fff', border: 'none', borderRadius: 6, padding: '8px 14px', cursor: 'pointer' }}>
+                Trigger Demo Warning
               </button>
             </div>
+          </section>
 
-            {/* Viewfinder & Evidence Recorder */}
-            <div style={styles.streamContainer}>
-              <div style={styles.streamHeader}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <Eye size={16} color="#38BDF8" />
-                  <span style={{ fontSize: '0.75rem', fontWeight: 'bold', color: '#38BDF8' }}>
-                    {activeFacingMode === 'user' ? 'FRONT SENSOR' : 'REAR SENSOR'} (80x60 MATRIX)
-                  </span>
-                </div>
-                {isRecording && (
-                  <div style={styles.recBadge}>
-                    <span style={styles.recDot}></span> REC (AES-GCM VAULT)
-                  </div>
-                )}
+          <section style={{ backgroundColor: '#1e293b', padding: 16, borderRadius: 8, border: '1px solid #334155', display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <h2 style={{ margin: 0, fontSize: '1rem', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <Activity size={18} /> Telemetry & Location
+            </h2>
+            <div>Pixel Velocity: <strong>{velocity} px/s</strong></div>
+            <div>Accelerometer: <strong>{motionSupported ? `${gForce} g` : 'Not supported on this device'}</strong></div>
+            <div style={{ borderTop: '1px solid #334155', paddingTop: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+                <MapPin size={16} /> Location Status: <strong>{location.status}</strong>
               </div>
-
-              <div style={{ position: 'relative', width: '100%', height: '240px', backgroundColor: '#000' }}>
-                <video 
-                  ref={videoRef} 
-                  autoPlay 
-                  playsInline 
-                  muted 
-                  style={{ width: '100%', height: '100%', objectFit: 'cover' }} 
-                />
-                <div style={styles.camLabelOverlay}>
-                  {systemState === 'DISARMED' 
-                    ? 'STANDBY — ARM WITH PIN TO BEGIN CONTINUOUS EVIDENCE RECORDING' 
-                    : `LIVE ENCRYPTED BUFFER (T-30s AUTO-LOCK) | ${activeFacingMode.toUpperCase()}`}
+              {location.latitude !== null ? (
+                <div style={{ fontSize: '0.85rem', color: '#cbd5e1' }}>
+                  {location.latitude.toFixed(5)}, {location.longitude.toFixed(5)} (±{location.accuracy ?? '?'}m)
                 </div>
-              </div>
+              ) : (
+                <div style={{ fontSize: '0.85rem', color: '#94a3b8' }}>Coordinates unavailable.</div>
+              )}
+              {locationError && <div style={{ fontSize: '0.8rem', color: '#fca5a5', marginTop: 4 }}>{locationError}</div>}
+              <button onClick={requestLocation} style={{ marginTop: 8, backgroundColor: '#334155', color: '#fff', border: 'none', borderRadius: 6, padding: '6px 12px', cursor: 'pointer' }}>
+                Refresh GPS
+              </button>
             </div>
+            <div style={{ borderTop: '1px solid #334155', paddingTop: 10 }}>
+              <button onClick={handleSMSHandoff} style={{ backgroundColor: '#0284c7', color: '#fff', border: 'none', borderRadius: 6, padding: '8px 14px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
+                <PhoneCall size={16} /> Open SMS App (Prefilled)
+              </button>
+            </div>
+          </section>
+        </main>
+      )}
 
-            {/* Emergency Panic Override Button */}
-            <div style={styles.sosSection}>
-              <div style={{
-                ...styles.sosPulseRing, 
-                background: systemState === 'THREAT' ? 'rgba(239, 68, 68, 0.4)' : 'rgba(239, 68, 68, 0.15)',
-                boxShadow: systemState === 'THREAT' ? '0 0 50px rgba(239, 68, 68, 0.8)' : '0 0 25px rgba(239, 68, 68, 0.3)'
-              }}>
-                <button 
-                  onClick={handleManualPanic} 
-                  style={{
-                    ...styles.sosButton,
-                    backgroundColor: systemState === 'THREAT' ? '#DC2626' : '#EF4444'
-                  }}
-                >
-                  <AlertTriangle size={36} color="#FFF" />
-                  <span style={{ marginTop: '4px', fontSize: '0.85rem', fontWeight: 'bold' }}>
-                    {systemState === 'THREAT' ? 'THREAT ACTIVE' : 'PANIC OVERRIDE'}
-                  </span>
+      {activeTab === 'contacts' && (
+        <section style={{ backgroundColor: '#1e293b', padding: 16, borderRadius: 8, border: '1px solid #334155' }}>
+          <h2 style={{ marginTop: 0, fontSize: '1rem' }}>Trusted Emergency Contacts (Test Contacts Only)</h2>
+          <p style={{ fontSize: '0.85rem', color: '#94a3b8' }}>
+            Contacts are stored locally in your browser&apos;s <code>localStorage</code> and used only to prefill your device&apos;s native SMS app.
+          </p>
+          <form onSubmit={handleAddContact} style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+            <input
+              type="text"
+              placeholder="Contact Name"
+              value={contactName}
+              onChange={(e) => setContactName(e.target.value)}
+              style={{ padding: 8, borderRadius: 6, border: '1px solid #475569', backgroundColor: '#0f172a', color: '#fff' }}
+            />
+            <input
+              type="tel"
+              placeholder="Phone (e.g. +15550100)"
+              value={contactPhone}
+              onChange={(e) => setContactPhone(e.target.value)}
+              style={{ padding: 8, borderRadius: 6, border: '1px solid #475569', backgroundColor: '#0f172a', color: '#fff' }}
+            />
+            <button type="submit" style={{ backgroundColor: '#2563eb', color: '#fff', border: 'none', borderRadius: 6, padding: '8px 14px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4 }}>
+              <Plus size={16} /> Add
+            </button>
+          </form>
+          {contactError && <p style={{ color: '#fca5a5', fontSize: '0.85rem' }}>{contactError}</p>}
+          <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {contacts.map((c) => (
+              <li key={c.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', backgroundColor: '#0f172a', padding: '8px 12px', borderRadius: 6 }}>
+                <span><strong>{c.name}</strong> — {c.phone}</span>
+                <button onClick={() => handleDeleteContact(c.id)} aria-label={`Delete ${c.name}`} style={{ background: 'none', border: 'none', color: '#f87171', cursor: 'pointer' }}>
+                  <Trash2 size={16} />
                 </button>
-              </div>
-            </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
-            {/* Telemetry Cards */}
-            <div style={styles.grid2}>
-              <div style={styles.metricCard}>
-                <MapPin size={18} color="#3B82F6" />
-                <div>
-                  <div style={styles.metricLabel}>GPS Geolocation</div>
-                  <div style={styles.metricVal}>
-                    {location.lat}, {location.lng} {location.isRealGPS ? '●' : '(Baseline)'}
-                  </div>
-                </div>
-              </div>
-              <div style={styles.metricCard}>
-                <ShieldAlert size={18} color="#8B5CF6" />
-                <div>
-                  <div style={styles.metricLabel}>Protocol Channel</div>
-                  <div style={styles.metricVal}>
-                    {isOnline ? 'SOCKET / CLOUD' : 'LOCAL VAULT / SMS'}
-                  </div>
-                </div>
-              </div>
-            </div>
+      {activeTab === 'incidents' && (
+        <section style={{ backgroundColor: '#1e293b', padding: 16, borderRadius: 8, border: '1px solid #334155' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+            <h2 style={{ margin: 0, fontSize: '1rem' }}>Incident History & Offline Queue</h2>
+            <button onClick={handleSyncOffline} style={{ backgroundColor: '#2563eb', color: '#fff', border: 'none', borderRadius: 6, padding: '6px 12px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <RefreshCw size={14} /> Sync Pending ({pendingIncidents.length})
+            </button>
           </div>
-        )}
-
-        {/* Tab 2: Logs */}
-        {activeTab === 'logs' && (
-          <div style={styles.tabContent}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h2 style={styles.sectionHeader}>Autonomous Audit Trail</h2>
-              <button 
-                onClick={() => syncStoredIncidents()} 
-                style={styles.syncBtn}
-              >
-                Flush / Sync Offline
-              </button>
+          {syncMessage && <p style={{ fontSize: '0.85rem', color: '#93c5fd' }}>{syncMessage}</p>}
+          {pendingIncidents.length > 0 && (
+            <div style={{ marginBottom: 16 }}>
+              <h3 style={{ fontSize: '0.9rem', color: '#fbbf24' }}>Pending Offline Queue (IndexedDB)</h3>
+              {pendingIncidents.map((p) => (
+                <div key={p.id || p.eventId} style={{ backgroundColor: '#0f172a', padding: 10, borderRadius: 6, marginBottom: 6, borderLeft: '3px solid #fbbf24' }}>
+                  <strong>{p.threatType}</strong> — {new Date(p.timestamp).toLocaleString()} (PENDING SYNC)
+                </div>
+              ))}
             </div>
+          )}
+          <div>
             {incidents.length === 0 ? (
-              <div style={styles.emptyState}>No autonomous threats registered yet.</div>
+              <p style={{ color: '#94a3b8' }}>No incidents recorded yet.</p>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                {incidents.map((item, idx) => (
-                  <div key={idx} style={styles.logCard}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span style={{ fontWeight: 'bold', color: '#EF4444' }}>{item.type}</span>
-                      <span style={styles.badge}>{item.status}</span>
-                    </div>
-                    <div style={{ fontSize: '0.8rem', color: '#9CA3AF', marginTop: '6px' }}>
-                      Time: {item.time} | Coordinates: {item.coords}
-                    </div>
+              incidents.map((inc) => (
+                <div key={inc._id || inc.alertId || inc.eventId} style={{ backgroundColor: '#0f172a', padding: 10, borderRadius: 6, marginBottom: 8 }}>
+                  <div><strong>{inc.threatType}</strong> ({inc.status || 'TRIGGERED'})</div>
+                  <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>
+                    {new Date(inc.timestamp).toLocaleString()} | Source: {inc.source || 'WEB_PWA'} | Location: {inc.location?.status || inc.locationStatus || 'UNAVAILABLE'}
                   </div>
-                ))}
-              </div>
+                </div>
+              ))
             )}
           </div>
-        )}
-
-        {/* Tab 3: Info & UN SDG 5 */}
-        {activeTab === 'info' && (
-          <div style={styles.tabContent}>
-            <h2 style={styles.sectionHeader}>About PRJ 542 & UN SDG 5</h2>
-            <div style={styles.infoCard}>
-              <h3 style={{ color: '#F3F4F6', marginBottom: '8px' }}>UN SDG 5: Gender Equality & Safety</h3>
-              <p style={{ color: '#D1D5DB', fontSize: '0.85rem', lineHeight: '1.4' }}>
-                PRJ 542 delivers multi-protocol autonomous protection. Operating under both zero-connectivity and cloud-connected paradigms, it streams continuous evidence chunks locally into an encrypted Web Crypto AES-GCM vault and dispatches emergency telemetry autonomously.
-              </p>
-            </div>
-            <div style={styles.infoCard}>
-              <h3 style={{ color: '#F3F4F6', marginBottom: '8px' }}>Covert Monitoring Setting</h3>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '0.85rem', color: '#D1D5DB' }}>
-                <input 
-                  type="checkbox" 
-                  checked={isCovertMode} 
-                  onChange={(e) => setIsCovertMode(e.target.checked)} 
-                />
-                <span>Mute tactical siren on threat (Silent Evidence Mode)</span>
-              </label>
-            </div>
-            <div style={styles.infoCard}>
-              <h3 style={{ color: '#F3F4F6', marginBottom: '8px' }}>Emergency Hotlines</h3>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '10px' }}>
-                <a href="tel:112" style={styles.contactBtn}><PhoneCall size={16} /> National Emergency (112)</a>
-                <a href="tel:1091" style={styles.contactBtn}><PhoneCall size={16} /> Women Helpline (1091)</a>
-              </div>
-            </div>
-          </div>
-        )}
-      </main>
-
-      {/* Arm PIN Modal */}
-      {showArmModal && (
-        <div style={styles.modalOverlay}>
-          <div style={styles.modalBox}>
-            <h3 style={{ margin: '0 0 10px 0', fontSize: '1rem' }}>Enter 4-Digit Vault PIN to Arm</h3>
-            <p style={{ fontSize: '0.75rem', color: '#94A3B8', margin: '0 0 15px 0' }}>
-              Your PIN derives a local 256-bit AES-GCM key to encrypt all offline evidence chunks.
-            </p>
-            <form onSubmit={handleArmSubmit}>
-              <input 
-                type="password" 
-                maxLength="4" 
-                autoFocus 
-                value={pinInput} 
-                onChange={(e) => setPinInput(e.target.value.replace(/\D/g, ''))} 
-                placeholder="4-digit PIN (e.g. 1234)" 
-                style={styles.pinInput} 
-              />
-              {pinError && <div style={{ color: '#EF4444', fontSize: '0.75rem', marginTop: '6px' }}>{pinError}</div>}
-              <div style={{ display: 'flex', gap: '10px', marginTop: '15px' }}>
-                <button type="button" onClick={() => setShowArmModal(false)} style={styles.cancelBtn}>Cancel</button>
-                <button type="submit" style={styles.confirmArmBtn}>ARM SYSTEM</button>
-              </div>
-            </form>
-          </div>
-        </div>
+        </section>
       )}
 
-      {/* Disarm PIN Modal */}
-      {showDisarmModal && (
-        <div style={styles.modalOverlay}>
-          <div style={styles.modalBox}>
-            <h3 style={{ margin: '0 0 10px 0', fontSize: '1rem', color: '#EF4444' }}>Disarm Safety Guard</h3>
-            <p style={{ fontSize: '0.75rem', color: '#94A3B8', margin: '0 0 15px 0' }}>
-              Enter your 4-digit PIN to silence alarms, stop camera recording, and disarm.
-            </p>
-            <form onSubmit={handleDisarmSubmit}>
-              <input 
-                type="password" 
-                maxLength="4" 
-                autoFocus 
-                value={pinInput} 
-                onChange={(e) => setPinInput(e.target.value.replace(/\D/g, ''))} 
-                placeholder="Enter 4-digit PIN" 
-                style={styles.pinInput} 
-              />
-              {pinError && <div style={{ color: '#EF4444', fontSize: '0.75rem', marginTop: '6px' }}>{pinError}</div>}
-              <div style={{ display: 'flex', gap: '10px', marginTop: '15px' }}>
-                <button type="button" onClick={() => setShowDisarmModal(false)} style={styles.cancelBtn}>Cancel</button>
-                <button type="submit" style={styles.confirmDisarmBtn}>CONFIRM DISARM</button>
-              </div>
-            </form>
-          </div>
-        </div>
+      {activeTab === 'settings' && (
+        <section style={{ backgroundColor: '#1e293b', padding: 16, borderRadius: 8, border: '1px solid #334155' }}>
+          <h2 style={{ marginTop: 0, fontSize: '1rem' }}>System Settings & Limitations</h2>
+          <p style={{ fontSize: '0.85rem', color: '#cbd5e1' }}>
+            <strong>Academic Proof of Concept:</strong> Motion analysis is experimental and not a certified assault detector. SMS handoff opens your native messaging app and requires manual confirmation. Blockchain anchoring is currently <code>NOT_CONFIGURED</code>.
+          </p>
+          <p style={{ fontSize: '0.85rem', color: '#94a3b8' }}>
+            Backend API: <code>{API_BASE_URL}</code> | Database Mode: <code>{backendHealth.dbMode}</code>
+          </p>
+          <button onClick={handleClearData} style={{ backgroundColor: '#dc2626', color: '#fff', border: 'none', borderRadius: 6, padding: '8px 14px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
+            <Trash2 size={16} /> Delete All Local Data
+          </button>
+        </section>
       )}
-
-      {/* Persistent Bottom Navigation */}
-      <nav style={styles.bottomNav}>
-        <button onClick={() => setActiveTab('monitor')} style={activeTab === 'monitor' ? styles.navBtnActive : styles.navBtn}>
-          <Activity size={18} /><span>Monitor</span>
-        </button>
-        <button onClick={() => setActiveTab('logs')} style={activeTab === 'logs' ? styles.navBtnActive : styles.navBtn}>
-          <ShieldAlert size={18} /><span>Logs</span>
-        </button>
-        <button onClick={() => setActiveTab('info')} style={activeTab === 'info' ? styles.navBtnActive : styles.navBtn}>
-          <Info size={18} /><span>Info & SDG 5</span>
-        </button>
-      </nav>
     </div>
   );
 }
-
-const styles = {
-  appContainer: { backgroundColor: '#0F172A', color: '#F8FAFC', minHeight: '100vh', display: 'flex', flexDirection: 'column', fontFamily: 'sans-serif', maxWidth: '520px', margin: '0 auto', boxShadow: '0 0 40px rgba(0,0,0,0.5)', position: 'relative', paddingBottom: '75px' },
-  header: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '1rem 1.25rem', backgroundColor: '#1E293B', borderBottom: '1px solid #334155' },
-  brandGroup: { display: 'flex', alignItems: 'center', gap: '10px' },
-  title: { fontSize: '1rem', fontWeight: 'bold', margin: 0 },
-  subtitle: { fontSize: '0.7rem', color: '#94A3B8', margin: 0 },
-  onlineBadge: { display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.65rem', backgroundColor: '#065F46', color: '#34D399', padding: '3px 6px', borderRadius: '4px', fontWeight: 'bold' },
-  offlineBadge: { display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.65rem', backgroundColor: '#7F1D1D', color: '#FCA5A5', padding: '3px 6px', borderRadius: '4px', fontWeight: 'bold' },
-  liveBadge: { display: 'flex', alignItems: 'center', gap: '5px', fontSize: '0.7rem', color: '#34D399', padding: '4px 8px', borderRadius: '20px', fontWeight: 'bold' },
-  pulseDot: { width: '7px', height: '7px', borderRadius: '50%' },
-  contentArea: { padding: '1rem', flex: 1 },
-  tabContent: { display: 'flex', flexDirection: 'column', gap: '1rem' },
-  statusCard: { display: 'flex', alignItems: 'center', gap: '10px', backgroundColor: '#1E293B', padding: '0.75rem 1rem', borderRadius: '10px', border: '2px solid #334155' },
-  actionBtn: { flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', color: '#FFF', border: 'none', padding: '10px', borderRadius: '8px', fontSize: '0.8rem', fontWeight: 'bold', cursor: 'pointer' },
-  threatSmsBanner: { display: 'flex', alignItems: 'center', gap: '12px', backgroundColor: '#DC2626', color: '#FFF', padding: '12px 16px', borderRadius: '10px', textDecoration: 'none', boxShadow: '0 0 20px rgba(220, 38, 38, 0.8)', animation: 'pulse 1s infinite' },
-  reengageBanner: { display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', backgroundColor: '#0284C7', color: '#FFF', padding: '12px', borderRadius: '8px', border: 'none', fontWeight: 'bold', fontSize: '0.8rem', cursor: 'pointer' },
-  streamContainer: { backgroundColor: '#1E293B', borderRadius: '10px', border: '1px solid #334155', overflow: 'hidden' },
-  streamHeader: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0.5rem 0.85rem', backgroundColor: '#0F172A', borderBottom: '1px solid #334155' },
-  recBadge: { display: 'flex', alignItems: 'center', gap: '4px', backgroundColor: '#DC2626', color: '#FFF', padding: '3px 8px', borderRadius: '4px', fontSize: '0.7rem', fontWeight: 'bold' },
-  recDot: { width: '6px', height: '6px', backgroundColor: '#FFF', borderRadius: '50%' },
-  camLabelOverlay: { position: 'absolute', bottom: '6px', left: '6px', right: '6px', backgroundColor: 'rgba(15,23,42,0.85)', padding: '4px 8px', borderRadius: '4px', color: '#38BDF8', fontSize: '0.65rem', textAlign: 'center', fontWeight: 'bold' },
-  sosSection: { display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', margin: '0.25rem 0' },
-  sosPulseRing: { borderRadius: '50%', padding: '10px' },
-  sosButton: { width: '120px', height: '120px', borderRadius: '50%', border: 'none', color: '#FFF', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' },
-  grid2: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' },
-  metricCard: { backgroundColor: '#1E293B', padding: '0.75rem', borderRadius: '10px', display: 'flex', alignItems: 'center', gap: '8px', border: '1px solid #334155' },
-  metricLabel: { fontSize: '0.7rem', color: '#94A3B8' },
-  metricVal: { fontSize: '0.75rem', fontWeight: 'bold', color: '#F1F5F9' },
-  sectionHeader: { fontSize: '1.1rem', fontWeight: 'bold', marginBottom: '0.5rem' },
-  emptyState: { textAlign: 'center', color: '#64748B', padding: '2.5rem 0', fontSize: '0.85rem' },
-  logCard: { backgroundColor: '#1E293B', padding: '0.85rem', borderRadius: '8px', borderLeft: '4px solid #EF4444' },
-  badge: { backgroundColor: '#8B5CF6', color: '#FFF', fontSize: '0.65rem', padding: '2px 6px', borderRadius: '4px' },
-  infoCard: { backgroundColor: '#1E293B', padding: '1rem', borderRadius: '10px', border: '1px solid #334155' },
-  contactBtn: { display: 'flex', alignItems: 'center', gap: '8px', backgroundColor: '#2563EB', color: '#FFF', padding: '10px', borderRadius: '6px', textDecoration: 'none', fontWeight: 'bold', fontSize: '0.85rem' },
-  syncBtn: { padding: '6px 12px', backgroundColor: '#2563EB', border: 'none', borderRadius: '6px', color: '#FFF', fontSize: '0.75rem', fontWeight: 'bold', cursor: 'pointer' },
-  modalOverlay: { position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.85)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '1rem' },
-  modalBox: { backgroundColor: '#1E293B', padding: '1.5rem', borderRadius: '12px', width: '100%', maxWidth: '360px', border: '1px solid #334155' },
-  pinInput: { width: '100%', padding: '12px', fontSize: '1.25rem', textAlign: 'center', letterSpacing: '8px', backgroundColor: '#0F172A', border: '1px solid #475569', borderRadius: '8px', color: '#FFF', boxSizing: 'border-box' },
-  cancelBtn: { flex: 1, padding: '10px', backgroundColor: '#475569', border: 'none', borderRadius: '6px', color: '#FFF', fontWeight: 'bold', cursor: 'pointer' },
-  confirmArmBtn: { flex: 1, padding: '10px', backgroundColor: '#10B981', border: 'none', borderRadius: '6px', color: '#FFF', fontWeight: 'bold', cursor: 'pointer' },
-  confirmDisarmBtn: { flex: 1, padding: '10px', backgroundColor: '#EF4444', border: 'none', borderRadius: '6px', color: '#FFF', fontWeight: 'bold', cursor: 'pointer' },
-  bottomNav: { position: 'fixed', bottom: 0, left: '50%', transform: 'translateX(-50%)', width: '100%', maxWidth: '520px', backgroundColor: '#1E293B', display: 'flex', justifyContent: 'space-around', padding: '10px 0', borderTop: '1px solid #334155', zIndex: 100 },
-  navBtn: { background: 'none', border: 'none', color: '#94A3B8', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '3px', fontSize: '0.7rem', cursor: 'pointer' },
-  navBtnActive: { background: 'none', border: 'none', color: '#38BDF8', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '3px', fontSize: '0.7rem', fontWeight: 'bold', cursor: 'pointer' }
-};
