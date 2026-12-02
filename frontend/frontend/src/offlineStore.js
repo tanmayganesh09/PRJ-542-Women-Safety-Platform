@@ -186,9 +186,9 @@ export async function syncStoredIncidents(apiBaseUrl) {
     videoChunks: serializedChunks
   };
 
-  const baseUrl = apiBaseUrl
-    || import.meta.env?.VITE_API_BASE_URL
-    || (typeof window !== 'undefined' ? `${window.location.protocol}//${window.location.hostname}:5005` : 'http://localhost:5005');
+  const baseUrl = apiBaseUrl !== undefined
+    ? apiBaseUrl
+    : (import.meta.env?.VITE_API_BASE_URL || '');
 
   try {
     const response = await fetch(`${baseUrl}/api/v1/sync-offline-logs`, {

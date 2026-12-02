@@ -1,26 +1,31 @@
-# PRJ 542 — Local Demonstration Guide
+# PRJ 542 — Project Demonstration Guide
 
-## 1. Start Backend & Frontend (PowerShell)
-
-Terminal 1 (Backend):
-```powershell
-npm --prefix backend start
-```
-
-Terminal 2 (Frontend):
-```powershell
-npm --prefix frontend/frontend run dev
-```
-
-Open in browser: `http://localhost:5173`
-
-## 2. Repeatable Demo Sequence
-
-1. Open **Contacts** tab and add a test contact (e.g., `Demo Contact`, `+15550100`).
-2. Return to **Monitor** tab and click **Arm Monitoring** (grant camera & location permissions if prompted).
-3. Click **Trigger Demo Warning** to simulate a `DEMO EVENT` motion anomaly.
-4. Click **Cancel (False Alarm)** to demonstrate false-alarm dismissal, or **Confirm SOS** to dispatch an incident.
-5. Click **MANUAL SOS** and verify the incident appears in **Incidents** via Socket.IO.
-6. Toggle browser DevTools → **Network → Offline**, click **MANUAL SOS** again, and verify it queues in **Pending Offline Queue (IndexedDB)**.
-7. Restore **Online** mode and verify automatic sync clears the pending queue.
-8. Click **Open SMS App (Prefilled)** to demonstrate the native `sms:` handoff without sending an actual message.
+1. **Start the backend:**
+   ```powershell
+   npm --prefix backend start
+   ```
+2. **Start the frontend:**
+   ```powershell
+   npm --prefix frontend/frontend run dev
+   ```
+3. **Open the application:**
+   Navigate to `https://localhost:5173` in a modern browser (accept the local dev self-signed certificate if prompted).
+4. **Show live camera monitoring:**
+   Click **Arm Monitoring** and grant camera permission to display the live preview.
+5. **Show GPS status:**
+   Grant location permission (or deny to demonstrate `UNAVAILABLE` handling without fabricated coordinates).
+6. **Demonstrate experimental motion analysis:**
+   Show `Foreground Activity Detected`, `NORMAL ACTIVITY`, `Motion Anomaly Score`, and click **Trigger Demo Warning** to demonstrate **Confirm SOS** vs **Cancel (False Alarm)**.
+7. **Trigger manual SOS:**
+   Click **MANUAL SOS** (works even if camera/GPS are unavailable).
+8. **Show incident creation:**
+   Observe the status banner confirming REST persistence (`POST /api/v1/trigger-alert`).
+9. **Show incident history:**
+   Open the **Incidents** tab to view the new incident delivered in real time via Socket.IO.
+10. **Explain the offline queue and SMS fallback:**
+    - Toggle DevTools **Offline**, trigger **MANUAL SOS**, and show the incident queued in IndexedDB until server acknowledgement.
+    - Click **Open SMS App (Prefilled)** to demonstrate the native `sms:` URI handoff (requires user confirmation in the messaging app).
+11. **Explain limitations and future work:**
+    - Motion analysis is an experimental heuristic (not a certified violence classifier).
+    - In-memory MongoDB is ephemeral unless `MONGODB_URI` is configured.
+    - Blockchain anchoring is `NOT_CONFIGURED`.

@@ -31,11 +31,7 @@ import {
 } from './wasmEngine';
 import { triggerSMSFallback } from './smsFallback';
 
-const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL ||
-  (typeof window !== 'undefined'
-    ? `${window.location.protocol}//${window.location.hostname}:5005`
-    : 'http://localhost:5005');
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 
 const CONTACTS_STORAGE_KEY = 'prj542_trusted_contacts_v1';
 
@@ -141,7 +137,7 @@ export default function App() {
     initDB().then(refreshPending).catch(() => {});
     Promise.resolve().then(() => fetchHealthAndIncidents());
 
-    const socket = io(API_BASE_URL, {
+    const socket = io(API_BASE_URL || undefined, {
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionAttempts: Infinity,
@@ -270,7 +266,7 @@ export default function App() {
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, [monitorState]);
+  }, [monitorState, motionSupported]);
 
   // Cleanup on unmount
   useEffect(() => () => stopMonitoring(), [stopMonitoring]);
@@ -288,7 +284,7 @@ export default function App() {
     };
     window.addEventListener('devicemotion', onMotion);
     return () => window.removeEventListener('devicemotion', onMotion);
-  }, [monitorState]);
+  }, [monitorState, motionSupported]);
 
   // Experimental 80x60 luminance differencing loop @ 4 FPS
   useEffect(() => {
@@ -327,7 +323,7 @@ export default function App() {
     }, 250);
 
     return () => clearInterval(interval);
-  }, [monitorState]);
+  }, [monitorState, motionSupported]);
 
   // Canonical SOS / Incident Dispatch
   const dispatchIncident = async ({ threatType, source, details }) => {
